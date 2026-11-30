@@ -150,8 +150,12 @@ runs each one's race tests and lint with `GOWORK=off`, against the example's own
 `go.mod` whose replace directives point back at this working tree — the list is
 derived from `examples/*` modules `go.work` doesn't use, so a new standalone
 example is picked up automatically. Run it before a PR that changes anything an
-example builds on (`state`, `durable`, `sink`, `source`); CI's standalone legs
-verify the same modules on every ready PR.
+example builds on (`state`, `telemetry`, `sink`, `source`). No standalone
+example's graph reaches `durable` — the one example that uses it,
+`examples/dispatch`, is in the workspace, where `mage test` covers it. CI's
+standalone legs verify these two examples on every ready PR, but their module
+matrices are hand-maintained: a new standalone example still needs an entry in
+`sink.yml` or `source.yml`.
 
 ## Performance
 

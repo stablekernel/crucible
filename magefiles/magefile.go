@@ -518,7 +518,7 @@ func standaloneExamples() ([]string, error) {
 // Regress runs the standalone example modules — the ones go.work keeps out (see
 // standaloneExamples) — with GOWORK=off: race tests and lint against each
 // example's own go.mod, whose replace directives point back at this working
-// tree, so a change to a module an example builds on (state, durable, sink,
+// tree, so a change to a module an example builds on (state, telemetry, sink,
 // source) is caught before the push instead of by CI's standalone legs.
 func Regress() error {
 	root, err := repoRoot()
