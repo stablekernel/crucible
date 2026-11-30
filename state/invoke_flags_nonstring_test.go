@@ -2,6 +2,7 @@ package state_test
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 
@@ -27,6 +28,16 @@ const (
 	childDoneEv
 	childErrEv
 )
+
+// intFailingBehavior is this file's own failing-spawn behavior rather than the
+// failingChildBehavior #268 added, so the pin compiles against the pre-#268
+// baseline it claims to fail at: dropped onto that baseline the file builds and
+// fails at the flag assertion, instead of failing to build and proving nothing.
+func intFailingBehavior() state.ActorBehavior {
+	return func(map[string]any) (state.ActorInstance, error) {
+		return nil, errors.New("can't start")
+	}
+}
 
 // intInvokeReg is the host palette for intInvokeParent's reducers, so a test
 // can rehydrate the machine through Provide with its Assigns bound.
@@ -123,7 +134,7 @@ func TestInvoke_NonStringZeroValuedOnErrorRoundTripsAsDeclared(t *testing.T) {
 	// The reloaded declaration still routes: a child that cannot start fails
 	// through the declared zero event, which the parent's transition on it catches.
 	parent := m2.Cast(&trec{}, state.WithInitialState[string]("idle"))
-	sys := state.NewActorSystem(parent).Register("child", failingChildBehavior())
+	sys := state.NewActorSystem(parent).Register("child", intFailingBehavior())
 	res := parent.Fire(ctx, startEv)
 	sys.Absorb(ctx, res.Effects)
 	if parent.Current() != "oops" {
@@ -153,7 +164,7 @@ func TestInvoke_NonStringZeroValuedOnErrorRoundTripsAsDeclared(t *testing.T) {
 	}
 	m4 := irNone.Provide(intInvokeReg()).Quench()
 	parentNone := m4.Cast(&trec{}, state.WithInitialState[string]("idle"))
-	sysNone := state.NewActorSystem(parentNone).Register("child", failingChildBehavior())
+	sysNone := state.NewActorSystem(parentNone).Register("child", intFailingBehavior())
 	resNone := parentNone.Fire(ctx, startEv)
 	sysNone.Absorb(ctx, resNone.Effects)
 	if parentNone.Current() != "supervising" {
