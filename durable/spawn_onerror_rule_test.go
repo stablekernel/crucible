@@ -215,8 +215,11 @@ func spawnAtStartRuleMachine(opts ...state.InvokeOption) stepMachine {
 // so the spawn — and its failure — are driven by Start itself rather than by a
 // step's Fire: the refused onError belongs to no step until the next one journals
 // it. It fires poke so that step lands, then Recovers once, and returns how many
-// times the behavior ran. A nonzero every checkpoints after every that many
-// steps, so the rule holds from a checkpoint's recorded sets as well as the tail.
+// times the behavior ran. The instance must sit in its initial state after Start
+// and after Recover alike: the refused onError, and the replay of the refusal the
+// step after journaled, move nothing. A nonzero every checkpoints after every
+// that many steps, so the rule holds from a checkpoint's recorded sets as well
+// as the tail.
 func startSeamSpawnRuleCalls(t *testing.T, m stepMachine, every ...int) int {
 	t.Helper()
 	ctx := context.Background()
@@ -249,8 +252,12 @@ func startSeamSpawnRuleCalls(t *testing.T, m stepMachine, every ...int) int {
 	if _, err = h.Fire(ctx, "poke"); err != nil {
 		t.Fatalf("Fire(poke): %v", err)
 	}
-	if _, err = durable.Recover(ctx, m, store, id, opts...); err != nil {
+	recovered, err := durable.Recover(ctx, m, store, id, opts...)
+	if err != nil {
 		t.Fatalf("Recover: %v", err)
+	}
+	if got := recovered.Instance().Current(); got != "spawning" {
+		t.Fatalf("state after Recover = %q, want spawning: the replayed refusal moved nothing", got)
 	}
 	return calls
 }
@@ -261,8 +268,9 @@ func startSeamSpawnRuleCalls(t *testing.T, m stepMachine, every ...int) int {
 // transition for — is refused as unroutable. That refusal is not a context's
 // ending, so Start returns its Handle (only a context-refused Fire fails it) with
 // the instance still in its initial state, the step after journals the refusal
-// with the spawn's failed set, and Recover leaves the behavior alone: the journal
-// holds what a retry would re-run. With and without a checkpoint after every
+// with the spawn's failed set, and Recover leaves the behavior alone and the
+// instance where it was: the journal holds what a retry would re-run, and the
+// refusal's replay moves nothing. With and without a checkpoint after every
 // step, so a checkpoint's recorded sets keep the rule too.
 func TestSpawnRule_ARefusedUnroutableOnErrorAtStartIsDone(t *testing.T) {
 	for _, every := range []int{0, 1} {
