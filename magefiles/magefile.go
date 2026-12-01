@@ -437,6 +437,116 @@ func SourceDestinations() error {
 	return nil
 }
 
+// parseGoWorkUses reads a go.work file's use directives and returns the modules
+// it uses, keyed by path relative to the repo root. It handles both shapes a
+// go.work can take — a single path on the use line and a parenthesized block,
+// which is this repo's — and ignores comments, quoted paths aside, and every
+// other directive.
+func parseGoWorkUses(gowork string) map[string]bool {
+	used := map[string]bool{}
+	inUse := false
+	for _, raw := range strings.Split(gowork, "\n") {
+		line := raw
+		if c := strings.Index(line, "//"); c >= 0 {
+			line = line[:c]
+		}
+		line = strings.TrimSpace(line)
+		switch {
+		case line == "":
+			continue
+		case strings.HasPrefix(line, "use ("):
+			inUse = true
+		case inUse && line == ")":
+			inUse = false
+		case strings.HasPrefix(line, "use "):
+			noteUse(used, strings.TrimSpace(strings.TrimPrefix(line, "use ")))
+		case inUse:
+			noteUse(used, line)
+		}
+	}
+	return used
+}
+
+// noteUse records one use directive's path, normalized to a root-relative slash
+// path. The root itself is not a module the targets iterate, so a bare use of it
+// records nothing.
+func noteUse(used map[string]bool, path string) {
+	path = strings.Trim(path, `"`)
+	path = strings.TrimPrefix(path, "./")
+	if path == "" || path == "." {
+		return
+	}
+	used[path] = true
+}
+
+// standaloneExamples returns the example modules go.work keeps out of the
+// workspace: every examples/* directory with a go.mod the workspace doesn't use.
+// Each builds via its own go.mod and replace directives — pointing back at this
+// working tree — so the Regress target runs them with GOWORK=off, and a new
+// standalone example joins the list on its own.
+func standaloneExamples() ([]string, error) {
+	root, err := repoRoot()
+	if err != nil {
+		return nil, err
+	}
+	gowork, err := os.ReadFile(filepath.Join(root, "go.work")) //nolint:gosec // a fixed in-repo path
+	if err != nil {
+		return nil, fmt.Errorf("read go.work: %w", err)
+	}
+	used := parseGoWorkUses(string(gowork))
+	entries, err := os.ReadDir(filepath.Join(root, "examples"))
+	if err != nil {
+		return nil, fmt.Errorf("read examples: %w", err)
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		mod := "examples/" + e.Name()
+		if _, err := os.Stat(filepath.Join(root, mod, "go.mod")); err != nil {
+			continue // not a module
+		}
+		if used[mod] {
+			continue // in the workspace: mage test covers it
+		}
+		out = append(out, mod)
+	}
+	return out, nil
+}
+
+// Regress runs the standalone example modules — the ones go.work keeps out (see
+// standaloneExamples) — with GOWORK=off: race tests and lint against each
+// example's own go.mod, whose replace directives point back at this working
+// tree, so a change to a module an example builds on (state, telemetry, sink,
+// source) is caught before the push instead of by CI's standalone legs.
+func Regress() error {
+	root, err := repoRoot()
+	if err != nil {
+		return err
+	}
+	cfg := filepath.Join(root, ".golangci.yml")
+	examples, err := standaloneExamples()
+	if err != nil {
+		return err
+	}
+	if len(examples) == 0 {
+		return fmt.Errorf("regress found no standalone example modules under examples/")
+	}
+	env := map[string]string{"GOWORK": "off"}
+	for _, mod := range examples {
+		dir := filepath.Join(root, mod)
+		fmt.Printf("==> regress: %s\n", mod)
+		if err := sh.RunWithV(env, "go", "test", "-C", dir, "-race", "./..."); err != nil {
+			return fmt.Errorf("test failed for %q: %w", mod, err)
+		}
+		if err := sh.RunWithV(env, "go", "-C", dir, "run", golangciLint, "run", "--config", cfg, "./..."); err != nil {
+			return fmt.Errorf("lint failed for %q: %w", mod, err)
+		}
+	}
+	return nil
+}
+
 // integrationModules are every sink and source module that ships a
 // //go:build integration test, run by Integration with GOWORK=off. It is the
 // in-workspace sink and source modules plus the standalone sink and source
