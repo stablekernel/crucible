@@ -123,6 +123,7 @@ Run `mage -l` to list everything. Each target iterates the suite's modules.
 | `build`    | `go build ./...` per module                           |
 | `test`     | `go test ./...` per module                            |
 | `testRace` | `go test -race ./...` per module                      |
+| `regress`  | race tests + lint for the standalone example modules, `GOWORK=off` |
 | `lint`     | `golangci-lint run` with the shared config per module |
 | `cover`    | tests with a coverage profile per module              |
 | `bench`    | benchmarks per module                                 |
@@ -142,6 +143,19 @@ marking it ready for review runs the full CI.
 Docs-only pull requests (changing only `*.md`, `docs/`, `LICENSE`, or `NOTICE`)
 skip the Go matrix automatically and are gated solely by the aggregate `gate`
 check, so a README tweak doesn't spend the full test run.
+
+The standalone example modules (`examples/sinkflow`, `examples/sourcedrive`) sit
+outside the workspace on purpose, so `mage test` never sees them. `mage regress`
+runs each one's race tests and lint with `GOWORK=off`, against the example's own
+`go.mod` whose replace directives point back at this working tree — the list is
+derived from `examples/*` modules `go.work` doesn't use, so a new standalone
+example is picked up automatically. Run it before a PR that changes anything an
+example builds on (`state`, `telemetry`, `sink`, `source`). No standalone
+example's graph reaches `durable` — the one example that uses it,
+`examples/dispatch`, is in the workspace, where `mage test` covers it. CI's
+standalone legs verify these two examples on every ready PR, but their module
+matrices are hand-maintained: a new standalone example still needs an entry in
+`sink.yml` or `source.yml`.
 
 ## Performance
 
@@ -186,7 +200,8 @@ Crucible uses trunk-based development.
 
 1. Branch off the default branch: `<type>/<short-description>`.
 2. Make focused commits; keep the history readable.
-3. Run `mage check` and ensure it is green.
+3. Run `mage check` and ensure it is green; add `mage regress` when the change
+   touches a module the standalone examples build on.
 4. Open a PR, fill out the template, and link any related issue.
 5. A maintainer (`@stablekernel/crucible-maintainers`) reviews and merges.
 
