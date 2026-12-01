@@ -196,3 +196,87 @@ func TestSpawnRule_SpawnActionDeclaredOnErrorWithNoTransitionIsDone(t *testing.T
 		t.Fatalf("behavior ran %d times, want Recover to leave it alone", got)
 	}
 }
+
+// spawnAtStartRuleMachine starts in spawning, which invokes child with the given
+// outcome options and declares no transition for spawnFailed, so a failed spawn
+// at Start drives a declared onError the parent's initial state refuses as
+// unroutable. poke keeps the state, so the step after Start can journal what
+// Start's spawns drove.
+func spawnAtStartRuleMachine(opts ...state.InvokeOption) stepMachine {
+	return state.ForgeFor[stepCtx]("spawnRuleStart").
+		Actor("child").
+		State("spawning").InvokeActor("child", opts...).
+		Initial("spawning").
+		Transition("spawning").On("poke").GoTo("spawning").
+		Quench()
+}
+
+// startSeamSpawnRuleCalls starts a machine whose initial state invokes the child,
+// so the spawn — and its failure — are driven by Start itself rather than by a
+// step's Fire: the refused onError belongs to no step until the next one journals
+// it. It fires poke so that step lands, then Recovers once, and returns how many
+// times the behavior ran. The instance must sit in its initial state after Start
+// and after Recover alike: the refused onError, and the replay of the refusal the
+// step after journaled, move nothing. A nonzero every checkpoints after every
+// that many steps, so the rule holds from a checkpoint's recorded sets as well
+// as the tail.
+func startSeamSpawnRuleCalls(t *testing.T, m stepMachine, every ...int) int {
+	t.Helper()
+	ctx := context.Background()
+	store, id := durable.NewMemStore(), durable.InstanceID("spawn-rule-start")
+	var calls int
+	opts := []stepOption{durable.WithActorPalette[string, string, stepCtx](map[string]state.ActorBehavior{
+		"child": func(in map[string]any) (state.ActorInstance, error) {
+			calls++
+			if calls == 1 {
+				return nil, errors.New("the child can't start yet")
+			}
+			return finishingChild()(in)
+		},
+	})}
+	for _, n := range every {
+		if n > 0 {
+			opts = append(opts, durable.WithCheckpointEvery[string, string, stepCtx](n))
+		}
+	}
+	h, err := durable.NewRunner(m, store, opts...).Start(ctx, id, stepCtx{}, state.WithInitialState("spawning"))
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("Start ran the behavior %d times, want once", calls)
+	}
+	if got := h.Instance().Snapshot().Current; got != "spawning" {
+		t.Fatalf("state after Start = %q, want spawning: the refused onError moved nothing", got)
+	}
+	if _, err = h.Fire(ctx, "poke"); err != nil {
+		t.Fatalf("Fire(poke): %v", err)
+	}
+	recovered, err := durable.Recover(ctx, m, store, id, opts...)
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if got := recovered.Instance().Current(); got != "spawning" {
+		t.Fatalf("state after Recover = %q, want spawning: the replayed refusal moved nothing", got)
+	}
+	return calls
+}
+
+// TestSpawnRule_ARefusedUnroutableOnErrorAtStartIsDone pins the rule at the Start
+// seam, where no step's Fire drives the spawn: the initial state's own invoke
+// fails, and its declared onError — which the initial state declares no
+// transition for — is refused as unroutable. That refusal is not a context's
+// ending, so Start returns its Handle (only a context-refused Fire fails it) with
+// the instance still in its initial state, the step after journals the refusal
+// with the spawn's failed set, and Recover leaves the behavior alone and the
+// instance where it was: the journal holds what a retry would re-run, and the
+// refusal's replay moves nothing. With and without a checkpoint after every
+// step, so a checkpoint's recorded sets keep the rule too.
+func TestSpawnRule_ARefusedUnroutableOnErrorAtStartIsDone(t *testing.T) {
+	for _, every := range []int{0, 1} {
+		m := spawnAtStartRuleMachine(state.WithInvokeOnError("spawnFailed"))
+		if got := startSeamSpawnRuleCalls(t, m, every); got != 1 {
+			t.Fatalf("every %d: behavior ran %d times, want Recover to leave it alone", every, got)
+		}
+	}
+}
