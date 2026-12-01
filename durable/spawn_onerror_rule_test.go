@@ -280,3 +280,35 @@ func TestSpawnRule_ARefusedUnroutableOnErrorAtStartIsDone(t *testing.T) {
 		}
 	}
 }
+
+// TestSpawnRule_AGuardRefusedOnErrorAtStartIsDone pins the rule at the Start
+// seam for a guard's refusal, which the seam's other pins cover for the
+// unroutable and context refusals: the initial state's own invoke fails, and
+// its declared onError — which the initial state declares a transition for,
+// but the guard on it refuses — is refused for the guard's reason. That
+// refusal is not a context's ending either, so Start returns its Handle (only
+// a context-refused Fire fails it) with the instance still in its initial
+// state, the step after journals the refusal with the spawn's failed set, and
+// Recover leaves the behavior alone and the instance where it was, as for the
+// unroutable refusal (TestSpawnRule_ARefusedUnroutableOnErrorAtStartIsDone):
+// one classification reads every refusal but a context ending as handled, and
+// a future split by refusal kind must keep this seam's guard path, as the Fire
+// seam keeps its own (TestSpawnRule_GuardRefusedOnErrorIsDone,
+// TestRecover_RunsAGuardedSpawnOnce). With and without a checkpoint after
+// every step, so a checkpoint's recorded sets keep the rule too.
+func TestSpawnRule_AGuardRefusedOnErrorAtStartIsDone(t *testing.T) {
+	for _, every := range []int{0, 1} {
+		m := state.ForgeFor[stepCtx]("spawnRuleGuardStart").
+			Guard("never", func(state.GuardCtx[stepCtx]) bool { return false }).
+			Actor("child").
+			State("spawning").InvokeActor("child", state.WithInvokeOnError("spawnFailed")).
+			State("failed").Final().
+			Initial("spawning").
+			Transition("spawning").On("spawnFailed").GoTo("failed").When("never").
+			Transition("spawning").On("poke").GoTo("spawning").
+			Quench()
+		if got := startSeamSpawnRuleCalls(t, m, every); got != 1 {
+			t.Fatalf("every %d: behavior ran %d times, want Recover to leave it alone", every, got)
+		}
+	}
+}
