@@ -191,8 +191,9 @@ const defaultMaxEventDataBytes = 8 << 20
 // room in FileStore's journal line; raise it for a Store with no such limit, or
 // raise FileStore's line limit to match with WithMaxLineBytes. A cap
 // above what the Store holds is not clamped: each Fire's driving event and payload
-// are still checked against what the Store holds, and a Fire that can't fit refuses
-// with ErrRecordTooLarge before the kernel runs, nothing applied. The cap covers
+// are still checked against what the Store holds — both counted as a Record stores
+// them, the event base64-encoded — and a Fire that can't fit refuses with
+// ErrRecordTooLarge before the kernel runs, nothing applied. The cap covers
 // the payload only, so a Record can still exceed a line with its Entries or
 // Effects, and FileStore then reports ErrRecordTooLarge after the kernel ran. A
 // non-positive n is ignored.

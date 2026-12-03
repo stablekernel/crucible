@@ -21,8 +21,9 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   the limit before the kernel runs. A Fire that can't fit refuses with
   `ErrRecordTooLarge` — nothing applied, the Handle usable — which, unlike the same
   sentinel at `Append`, doesn't match `ErrHandleFailed`, so a caller can tell the
-  two apart. The event is marshaled once before the kernel runs its own marshal to
-  size it; a Store that reports no limit pays nothing. The Entries and Effects a
+  two apart. The event is marshaled once before the kernel runs its own marshal,
+  to size it as the Record holds it — base64-encoded, about 4/3 the JSON — and a
+  Store that reports no limit pays nothing. The Entries and Effects a
   step adds past the event and payload exist only after the kernel runs, so they
   stay checked at `Append` alone, as before. `FileStore.MaxRecordBytes` is the new
   method; **for Store authors:** implementing `RecordLimiter` is optional, as
