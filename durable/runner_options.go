@@ -28,6 +28,11 @@ type runnerConfig[S comparable, E comparable, C any] struct {
 	// as its JSON form. Zero until NewRunner resolves the default against the
 	// Store (see defaultMaxEventDataBytes); WithMaxEventDataBytes sets it.
 	maxEventData int
+	// maxResult caps a settled outcome's stored form, in bytes: a service's result
+	// or an actor's done-data, as the settle decodes it and the journal records it.
+	// Zero means no cap until NewRunner derives one from what the Store holds;
+	// WithMaxResultBytes sets it.
+	maxResult int
 	// eventDataDecoder rebuilds a recorded WithEventData payload; it defaults to
 	// DecodeAs[any].
 	eventDataDecoder EventDataDecoder[E]
@@ -201,6 +206,33 @@ func WithMaxEventDataBytes[S comparable, E comparable, C any](n int) Option[S, E
 	return func(c *runnerConfig[S, E, C]) {
 		if n > 0 {
 			c.maxEventData = n
+		}
+	}
+}
+
+// WithMaxResultBytes sets the largest stored size, in bytes, that a settled outcome
+// may have and still drive the parent — a service's result, an actor's done-data —
+// measured as the JSON the settle decodes, which the journal records. A larger
+// outcome settles as the failure it can't escape being: the invocation's or the
+// actor's declared onError routes an error wrapping ErrResultTooLarge — escalating
+// as any unhandled actor failure does when none is declared — before the outcome
+// drives the parent, so the kernel moves only through the failure route, the Handle
+// stays healthy, and the refusal replays deterministically: the journal records the
+// failure's message, not the outcome.
+//
+// It defaults to the largest Record the Store accepts less the entry's envelope (a
+// RecordLimiter's MaxRecordBytes; FileStore's line limit less 256 bytes), or no cap
+// when the Store reports none, so an outcome that fits what the Store holds settles
+// exactly as before and only one that can't journal refuses. The cap applies to a
+// live outcome only: a recorded one replays under whatever cap it was recorded
+// under, so lowering the cap never fails a Recover. It covers a successful
+// outcome's stored form; a failure's message is recorded as-is, however long, and a
+// result that won't decode still parks, as long as it is under the cap — an
+// oversized one is refused first. A non-positive n is ignored, leaving the default.
+func WithMaxResultBytes[S comparable, E comparable, C any](n int) Option[S, E, C] {
+	return func(c *runnerConfig[S, E, C]) {
+		if n > 0 {
+			c.maxResult = n
 		}
 	}
 }

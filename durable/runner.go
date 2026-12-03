@@ -83,9 +83,11 @@ type Runner[S comparable, E comparable, C any] struct {
 // baseline (no periodic checkpoint, JSON event encoding). Each Runner owns its own
 // cache of result types' full spellings (see typeNames), so no two Runners share
 // state. A Store that says what it holds (RecordLimiter, as FileStore does) sets
-// two defaults: the WithMaxEventDataBytes cap resolves inside what the Store holds
-// when no option sets it, and every Fire checks its event and payload against the
-// limit before the kernel runs (see Handle.Fire).
+// three defaults: the WithMaxEventDataBytes cap resolves inside what the Store holds
+// when no option sets it, every Fire checks its event and payload against the limit
+// before the kernel runs (see Handle.Fire), and the WithMaxResultBytes settle cap
+// derives from it, refusing an outcome that can't journal before it drives the
+// parent (see replayableOutcome).
 func NewRunner[S comparable, E comparable, C any](m *state.Machine[S, E, C], st Store, opts ...Option[S, E, C]) *Runner[S, E, C] {
 	cfg := resolveRunner(opts...)
 	limit := storeRecordLimit(st)
@@ -102,6 +104,15 @@ func NewRunner[S comparable, E comparable, C any](m *state.Machine[S, E, C], st 
 		if half := limit / 2; half > 0 && half < cfg.maxEventData {
 			cfg.maxEventData = half
 		}
+	}
+	if cfg.maxResult <= 0 && limit > 0 {
+		// The default settle cap keeps a whole settle entry — the outcome's JSON
+		// plus the entry's and the Record's envelopes — inside what the Store
+		// holds, with margin, so by default an outcome that can't journal refuses
+		// before it drives the parent (see replayableOutcome) rather than failing
+		// the Handle at Append after the kernel moved. A Store that reports no
+		// limit caps nothing, as before.
+		cfg.maxResult = max(1, limit-recordEnvelopeBytes)
 	}
 	return &Runner[S, E, C]{
 		machine:     m,
@@ -830,7 +841,7 @@ func (r *Runner[S, E, C]) newServiceRunner(inst *state.Instance[S, E, C]) (*stat
 		return nil, nil
 	}
 	settled := &settledJSON{}
-	return state.NewServiceRunner(inst, r.cfg.serviceReg).WithResultTransform(replayableOutcome(r.cfg.eventDataDecoder, r.cfg.resultAliases, r.names, settled, "service result", "service error")), settled
+	return state.NewServiceRunner(inst, r.cfg.serviceReg).WithResultTransform(replayableOutcome(r.cfg.eventDataDecoder, r.cfg.resultAliases, r.cfg.maxResult, r.names, settled, "service result", "service error")), settled
 }
 
 // newActorSystem builds the kernel host driver for child-machine actors bound to
@@ -841,7 +852,11 @@ func (r *Runner[S, E, C]) newServiceRunner(inst *state.Instance[S, E, C]) (*stat
 // The system settles through the same transform the ServiceRunner does (see
 // replayableOutcome), so an actor's output reaches the parent decoded for its onDone
 // event, live as a replay of the recorded JSON does, and an error arrives as an error
-// with the message a Store keeps. The transform runs only when the settle routes a
+// with the message a Store keeps. The transform caps a live outcome at
+// WithMaxResultBytes: done-data over it settles as the actor's failure — its onError
+// routes an error wrapping ErrResultTooLarge, escalating when none is declared — so
+// the refusal lands before the outcome drives the parent, not at Append after it.
+// The transform runs only when the settle routes a
 // completion (see WithSettleTransform), so one that routes nothing — a spawn with no
 // onDone for its outcome — consults no decoder, aborts nothing and journals nothing.
 // The wrapper hands the JSON the transform decoded to
@@ -864,7 +879,7 @@ func (r *Runner[S, E, C]) newActorSystem(inst *state.Instance[S, E, C]) (*state.
 		// to the settle still in flight — notes no abort and fails no Handle.
 		WithSettleAbortObserver(func(sa state.SettleAbort[E]) { fires.aborted(sa.Abort) })
 	settleJSON := &settledJSON{}
-	outcome := replayableOutcome(r.cfg.eventDataDecoder, r.cfg.resultAliases, r.names, settleJSON, "actor done-data", "actor error")
+	outcome := replayableOutcome(r.cfg.eventDataDecoder, r.cfg.resultAliases, r.cfg.maxResult, r.names, settleJSON, "actor done-data", "actor error")
 	sys.WithSettleTransform(func(event E, output any, err error) (any, error, error) {
 		out, outErr, abort := outcome(event, output, err)
 		if abort == nil {
