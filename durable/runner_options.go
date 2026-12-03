@@ -185,8 +185,9 @@ const defaultMaxEventDataBytes = 8 << 20
 // error, its message's JSON form. A larger one refuses the Fire with
 // ErrEventDataEncoding before the kernel runs. It defaults to 8 MiB, which leaves a
 // payload room in FileStore's journal line; raise it for a Store with no such
-// limit. The cap covers the payload only, so a Record can still exceed a line
-// with its Event, Entries or Effects, and FileStore then reports ErrRecordTooLarge
+// limit, or raise FileStore's line limit to match with WithMaxLineBytes. The cap
+// covers the payload only, so a Record can still exceed a line with its Event,
+// Entries or Effects, and FileStore then reports ErrRecordTooLarge
 // after the kernel ran. A non-positive n is ignored.
 func WithMaxEventDataBytes[S comparable, E comparable, C any](n int) Option[S, E, C] {
 	return func(c *runnerConfig[S, E, C]) {
