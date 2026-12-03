@@ -325,6 +325,16 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Fixed
 
+- **`WithMaxEventDataBytes` counts a payload's stored size.** The check counted the
+  payload's JSON bytes, but a Record holds them in `EventData` base64-encoded — about
+  4/3 larger — so with a raised cap a payload under it passed the check, the kernel
+  transitioned, and `FileStore.Append` then refused the Record with `ErrRecordTooLarge`
+  because it no longer fit the 16 MiB journal line: the live instance had moved and the
+  store had not. The cap now bounds the size a Store holds the payload at — its JSON
+  base64-encoded, in quotes; an error's message as its JSON form — so a payload that
+  passes is one a store sized for the cap can write, and the refusal lands before the
+  kernel runs, as every payload refusal does. The 8 MiB default, already inside
+  FileStore's line, now bounds about 6 MiB of JSON (#242).
 - **An actor stopped in the step that spawns it, or before it respawns, is recorded
   as ended.** An explicit `StopActor` that a step's own effects hold, or a parent
   `Fire` an earlier spawn drove, while the actor's state stays active, skipped the

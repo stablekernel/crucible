@@ -2,6 +2,7 @@ package durable
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2250,8 +2251,18 @@ func encodeEventData[E comparable](event E, opts []state.FireOption, maxBytes in
 	if err != nil {
 		return payload, nil, fmt.Errorf("%w: %w", ErrEventDataEncoding, err)
 	}
-	if len(b) > maxBytes {
-		return payload, nil, eventDataTooLarge(len(b), maxBytes)
+	// The size a Store holds the payload at: Record.EventData carries its JSON as
+	// base64 text in quotes, about 4/3 the JSON; an error's message is held as the
+	// JSON b already is. Counting that keeps the cap on what a store must hold,
+	// so a payload that passes is one a store sized for the cap can write, rather
+	// than one a raised cap lets by only for Append to refuse once the kernel has
+	// moved.
+	size := len(b)
+	if !isErr {
+		size = base64.StdEncoding.EncodedLen(len(b)) + 2
+	}
+	if size > maxBytes {
+		return payload, nil, eventDataTooLarge(size, maxBytes)
 	}
 	if isErr {
 		payload.errMsg = &msg
@@ -2313,9 +2324,10 @@ func marshalPayload(v any) (b []byte, err error) {
 	return json.Marshal(v)
 }
 
-// eventDataTooLarge reports a payload over the Runner's cap.
+// eventDataTooLarge reports a payload over the Runner's cap, at the size a Store
+// holds it at.
 func eventDataTooLarge(size, maxBytes int) error {
-	return fmt.Errorf("%w: payload is %d bytes, over the %d byte limit", ErrEventDataEncoding, size, maxBytes)
+	return fmt.Errorf("%w: payload stores as %d bytes, over the %d byte limit", ErrEventDataEncoding, size, maxBytes)
 }
 
 // decode returns the payload as a Fire sees it, live and when a replay re-Fires the

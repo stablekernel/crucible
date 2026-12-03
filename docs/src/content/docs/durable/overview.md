@@ -197,5 +197,5 @@ event, for example `durable.DecodeAs[Order]`. Without one, a payload decodes as 
 form, so `Handle.Fire` refuses a struct or an integer rather than hand the reducer a map
 or a `float64`. An error stays an error with the same message, with any invalid UTF-8
 replaced. `Handle.Fire` refuses a payload that decodes as a different type, one it can't
-record, or one over `WithMaxEventDataBytes` (8 MiB by default), with
-`ErrEventDataEncoding`, and nothing applies.
+record, or one over `WithMaxEventDataBytes` (8 MiB by default, counted as the base64
+form a Record stores it as), with `ErrEventDataEncoding`, and nothing applies.
