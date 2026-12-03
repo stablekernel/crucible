@@ -368,6 +368,62 @@ func TestFire_EventData_Refused(t *testing.T) {
 	}
 }
 
+// TestFire_EventData_SizeBoundaryAtTheLimit proves the cap counts the payload's
+// stored size, exactly at its edge: a payload whose base64 form, in quotes, is
+// exactly the cap passes, and one JSON byte more — which crosses a base64
+// quantum — refuses before the kernel runs. An error message's boundary stays
+// its JSON form, which is the form the Record holds it as.
+func TestFire_EventData_SizeBoundaryAtTheLimit(t *testing.T) {
+	// 46 'a's marshal to 48 JSON bytes, which base64-encode to 64 text bytes, 66
+	// in quotes: exactly the cap.
+	const cap = 66
+	tests := []struct {
+		name    string
+		payload any
+		refused bool
+	}{
+		{"data exactly at the limit", strings.Repeat("a", 46), false},
+		{"data one JSON byte over", strings.Repeat("a", 47), true},
+		{"an error exactly at the limit", errors.New(strings.Repeat("a", 64)), false},
+		{"an error one byte over", errors.New(strings.Repeat("a", 65)), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := context.Background()
+			var seen []any
+			store := durable.NewMemStore()
+			h, err := durable.NewRunner(payloadMachine(&seen), store,
+				durable.WithMaxEventDataBytes[string, string, *runCtx](cap)).
+				Start(ctx, "p-1", &runCtx{}, state.WithInitialState("open"))
+			if err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			_, err = h.Fire(ctx, "add", state.WithEventData(tt.payload))
+			if tt.refused {
+				if !errors.Is(err, durable.ErrEventDataEncoding) {
+					t.Fatalf("Fire err = %v, want ErrEventDataEncoding", err)
+				}
+				if len(seen) != 0 {
+					t.Fatalf("assign ran on a refused Fire: %v", seen)
+				}
+				if n := tailLen(t, store, "p-1"); n != 0 {
+					t.Fatalf("records = %d, want 0", n)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Fire: %v", err)
+			}
+			if len(seen) != 1 {
+				t.Fatalf("assign ran %d times, want 1", len(seen))
+			}
+			if n := tailLen(t, store, "p-1"); n != 1 {
+				t.Fatalf("records = %d, want 1", n)
+			}
+		})
+	}
+}
+
 // TestFire_EventData_LeavesTheCallersOptionsAlone proves the decoded option doesn't
 // land in spare capacity of the caller's slice.
 func TestFire_EventData_LeavesTheCallersOptionsAlone(t *testing.T) {
@@ -411,6 +467,92 @@ func TestFileStore_RecordOverTheLineLimit_IsRefused(t *testing.T) {
 	}
 	if _, tail, err := reopened.Load(ctx, id); err != nil || len(tail) != 1 {
 		t.Fatalf("Load = (%d records, %v), want (1, nil)", len(tail), err)
+	}
+}
+
+// TestFileStore_EventDataOverARaisedCap_RefusedBeforeTheKernelRuns proves a payload
+// whose stored form is over the cap — 13 MiB of JSON, about 17.3 MiB base64, under
+// a 14 MiB cap — refuses the Fire with ErrEventDataEncoding before the kernel runs,
+// rather than moving the instance and failing at Append with ErrRecordTooLarge,
+// the live run out of step with the store (#242).
+func TestFileStore_EventDataOverARaisedCap_RefusedBeforeTheKernelRuns(t *testing.T) {
+	ctx := context.Background()
+	st, err := durable.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	r := durable.NewRunner(linearMachine(), st,
+		durable.WithMaxEventDataBytes[string, string, *runCtx](14<<20))
+	const id = durable.InstanceID("big")
+	h, err := r.Start(ctx, id, &runCtx{}, state.WithInitialState("idle"))
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	payload := strings.Repeat("a", 13<<20)
+	_, err = h.Fire(ctx, "go", state.WithEventData(payload))
+	if !errors.Is(err, durable.ErrEventDataEncoding) {
+		t.Fatalf("Fire err = %v, want ErrEventDataEncoding", err)
+	}
+	if errors.Is(err, durable.ErrRecordTooLarge) {
+		t.Fatalf("Fire err = %v, want the Runner's refusal, not the Store's", err)
+	}
+	if got := h.Instance().Snapshot().Current; got != "idle" {
+		t.Fatalf("refused Fire moved the instance: current = %q, want idle", got)
+	}
+	if n := tailLen(t, st, id); n != 0 {
+		t.Fatalf("records = %d, want 0", n)
+	}
+	// The refusal leaves the Handle usable, as any payload refusal does.
+	if _, err = h.Fire(ctx, "go", state.WithEventData("small")); err != nil {
+		t.Fatalf("Fire after the refusal: %v", err)
+	}
+	if got := h.Instance().Snapshot().Current; got != "active" {
+		t.Fatalf("current = %q, want active", got)
+	}
+}
+
+// TestFileStore_EventDataUnderARaisedCap_IsStored proves a payload that passes the
+// cap at its stored size is one FileStore can write: 9 MiB of JSON, about 12 MiB
+// base64, passes a 14 MiB cap, journals, and replays byte-identically from a
+// reopened store.
+func TestFileStore_EventDataUnderARaisedCap_IsStored(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := durable.NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	r := durable.NewRunner(linearMachine(), st,
+		durable.WithMaxEventDataBytes[string, string, *runCtx](14<<20))
+	const id = durable.InstanceID("big")
+	h, err := r.Start(ctx, id, &runCtx{}, state.WithInitialState("idle"))
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	payload := strings.Repeat("a", 9<<20)
+	if _, err = h.Fire(ctx, "go", state.WithEventData(payload)); err != nil {
+		t.Fatalf("Fire: %v", err)
+	}
+	if n := tailLen(t, st, id); n != 1 {
+		t.Fatalf("records = %d, want 1", n)
+	}
+	reopened, err := durable.NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	_, tail, err := reopened.Load(ctx, id)
+	if err != nil || len(tail) != 1 {
+		t.Fatalf("Load = (%d records, %v), want (1, nil)", len(tail), err)
+	}
+	if want := `"` + payload + `"`; string(tail[0].EventData) != want {
+		t.Fatal("journal holds a different payload than the one Fire accepted")
+	}
+	recovered, err := durable.Recover(ctx, linearMachine(), reopened, id)
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if live, got := handleSnapshot(t, h), handleSnapshot(t, recovered); got != live {
+		t.Fatalf("recovered instance differs from live:\n live: %s\n got:  %s", live, got)
 	}
 }
 

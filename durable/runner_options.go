@@ -23,7 +23,9 @@ type runnerConfig[S comparable, E comparable, C any] struct {
 	checkpointEvery int
 	// eventCodec reconstructs a recorded event for replay; it defaults to JSON.
 	eventCodec EventCodec[E]
-	// maxEventData caps a WithEventData payload's JSON form, in bytes.
+	// maxEventData caps a WithEventData payload, in bytes, measured as a Record
+	// stores it: a data payload's JSON form base64-encoded, an error's message
+	// as its JSON form.
 	maxEventData int
 	// eventDataDecoder rebuilds a recorded WithEventData payload; it defaults to
 	// DecodeAs[any].
@@ -174,15 +176,17 @@ func WithEffectHandler[S comparable, E comparable, C any](h EffectHandler) Optio
 }
 
 // defaultMaxEventDataBytes keeps a payload alone inside FileStore's 16 MiB journal line,
-// after a Record encodes its JSON form in base64.
+// counted as a Record stores it: its JSON form base64-encoded.
 const defaultMaxEventDataBytes = 8 << 20
 
 // WithMaxEventDataBytes sets the largest state.WithEventData payload Handle.Fire
-// accepts, measured as its JSON form; for an error, its message's JSON form. A larger one
-// refuses the Fire with ErrEventDataEncoding before the kernel runs. It defaults to
-// 8 MiB, which leaves a payload room in FileStore's journal line; raise it for a Store
-// with no such limit. The cap covers the payload only, so a Record can still exceed a
-// line with its Event, Entries or Effects, and FileStore then reports ErrRecordTooLarge
+// accepts, measured as a Record stores it: its JSON form base64-encoded, about
+// 4/3 the JSON, in the quotes Record.EventData's encoding wraps it in; for an
+// error, its message's JSON form. A larger one refuses the Fire with
+// ErrEventDataEncoding before the kernel runs. It defaults to 8 MiB, which leaves a
+// payload room in FileStore's journal line; raise it for a Store with no such
+// limit. The cap covers the payload only, so a Record can still exceed a line
+// with its Event, Entries or Effects, and FileStore then reports ErrRecordTooLarge
 // after the kernel ran. A non-positive n is ignored.
 func WithMaxEventDataBytes[S comparable, E comparable, C any](n int) Option[S, E, C] {
 	return func(c *runnerConfig[S, E, C]) {
