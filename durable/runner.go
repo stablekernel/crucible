@@ -86,8 +86,9 @@ type Runner[S comparable, E comparable, C any] struct {
 // three defaults: the WithMaxEventDataBytes cap resolves inside what the Store holds
 // when no option sets it, every Fire checks its event and payload against the limit
 // before the kernel runs (see Handle.Fire), and the WithMaxResultBytes settle cap
-// derives from it, refusing an outcome that can't journal before it drives the
-// parent (see replayableOutcome).
+// derives from it — none when the limit can't hold a whole settle entry — refusing
+// an outcome that can't journal before it drives the parent (see
+// replayableOutcome).
 func NewRunner[S comparable, E comparable, C any](m *state.Machine[S, E, C], st Store, opts ...Option[S, E, C]) *Runner[S, E, C] {
 	cfg := resolveRunner(opts...)
 	limit := storeRecordLimit(st)
@@ -107,12 +108,20 @@ func NewRunner[S comparable, E comparable, C any](m *state.Machine[S, E, C], st 
 	}
 	if cfg.maxResult <= 0 && limit > 0 {
 		// The default settle cap keeps a whole settle entry — the outcome's JSON
-		// plus the entry's and the Record's envelopes — inside what the Store
-		// holds, with margin, so by default an outcome that can't journal refuses
-		// before it drives the parent (see replayableOutcome) rather than failing
-		// the Handle at Append after the kernel moved. A Store that reports no
-		// limit caps nothing, as before.
-		cfg.maxResult = max(1, limit-recordEnvelopeBytes)
+		// in the entry's wire form, counted with the entry's fixed shape
+		// (settleEntryEnvelopeBytes) — inside what the Store holds, with the
+		// Record's envelope (recordEnvelopeBytes) beside it, so by default an
+		// outcome that can't journal refuses before it drives the parent (see
+		// replayableOutcome) rather than failing the Handle at Append after the
+		// kernel moved. A limit that can't hold the Record's envelope beside
+		// even a minimal settle entry — the entry's fixed shape and a byte of
+		// payload — derives no cap, as a Store that reports no limit does:
+		// every settle is then checked only at Append, the honest posture left,
+		// where a cap derived from a floor that small would refuse every settle
+		// there is.
+		if room := limit - recordEnvelopeBytes; room > settleEntryEnvelopeBytes {
+			cfg.maxResult = room
+		}
 	}
 	return &Runner[S, E, C]{
 		machine:     m,
@@ -841,7 +850,7 @@ func (r *Runner[S, E, C]) newServiceRunner(inst *state.Instance[S, E, C]) (*stat
 		return nil, nil
 	}
 	settled := &settledJSON{}
-	return state.NewServiceRunner(inst, r.cfg.serviceReg).WithResultTransform(replayableOutcome(r.cfg.eventDataDecoder, r.cfg.resultAliases, r.cfg.maxResult, r.names, settled, "service result", "service error")), settled
+	return state.NewServiceRunner(inst, r.cfg.serviceReg).WithResultTransform(replayableOutcome(r.cfg.eventDataDecoder, r.cfg.resultAliases, r.cfg.maxResult, r.names, settled, serviceSettleEntry[E], "service result", "service error")), settled
 }
 
 // newActorSystem builds the kernel host driver for child-machine actors bound to
@@ -879,7 +888,7 @@ func (r *Runner[S, E, C]) newActorSystem(inst *state.Instance[S, E, C]) (*state.
 		// to the settle still in flight — notes no abort and fails no Handle.
 		WithSettleAbortObserver(func(sa state.SettleAbort[E]) { fires.aborted(sa.Abort) })
 	settleJSON := &settledJSON{}
-	outcome := replayableOutcome(r.cfg.eventDataDecoder, r.cfg.resultAliases, r.cfg.maxResult, r.names, settleJSON, "actor done-data", "actor error")
+	outcome := replayableOutcome(r.cfg.eventDataDecoder, r.cfg.resultAliases, r.cfg.maxResult, r.names, settleJSON, actorSettleEntry[E], "actor done-data", "actor error")
 	sys.WithSettleTransform(func(event E, output any, err error) (any, error, error) {
 		out, outErr, abort := outcome(event, output, err)
 		if abort == nil {
@@ -2400,12 +2409,17 @@ func eventDataTooLarge(size, maxBytes int) error {
 	return fmt.Errorf("%w: payload stores as %d bytes, over the %d byte limit", ErrEventDataEncoding, size, maxBytes)
 }
 
-// recordEnvelopeBytes reserves room for the JSON envelope a Record wraps its Event
-// and EventData in — the keys, the step, the brackets — so a Fire whose event and
-// payload sit just under what the Store holds still journals. It covers the
-// envelope alone: the Entries and Effects a step adds exist only after the kernel
-// runs, no pre-kernel check can size them, and a Store still refuses those at
-// Append, after the kernel moved.
+// recordEnvelopeBytes reserves room for the Record's fixed fields — the keys, the
+// step, the brackets, the actor-set shapes — everything a Record's JSON line
+// holds besides its content, so a check that counts the content alone leaves the
+// line inside what the Store holds. Two checks derive from it: the Fire check
+// (refuseUnrecordable) counts an event and payload at the size the Record holds
+// them at, and the settle cap (WithMaxResultBytes) counts a whole settle entry's
+// payload plus the entry's own fixed shape (settleEntryEnvelopeBytes), actor-set
+// shapes among it, so this reserve stands for the Record's remaining fixed
+// fields there. It covers the fixed fields alone: the Entries and Effects a step
+// adds exist only after the kernel runs, no pre-kernel check can size them, and
+// a Store still refuses those at Append, after the kernel moved.
 const recordEnvelopeBytes = 256
 
 // refuseUnrecordable refuses a Fire whose driving event and payload — the parts of

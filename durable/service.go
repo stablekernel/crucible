@@ -180,9 +180,11 @@ func (h *Handle[S, E, C]) drainServices() []state.JournalEntry {
 // whose payload won't marshal doesn't fail it: it is recorded by id and kind, as
 // recordEffects says, and dispatches as any effect does.
 //
-// A result over WithMaxResultBytes, measured as its stored form, settles as the
-// service's own failure instead of driving the parent: onError routes an error
-// wrapping ErrResultTooLarge — the same route any failing service takes — before any
+// A result over WithMaxResultBytes, measured as its stored form — the payload of
+// the journal entry that records it, with its Go type, plus the entry's fixed
+// shape — settles as the service's own failure instead of driving the parent:
+// onError routes an error wrapping ErrResultTooLarge — the same route any
+// failing service takes — before any
 // onDone or onError Assign of the result runs, the Handle stays healthy, the journal
 // records the refusal's message rather than the result, and a replay re-settles the
 // same failure, so the ServiceFn never runs again. The refusal takes precedence over
@@ -192,7 +194,9 @@ func (h *Handle[S, E, C]) drainServices() []state.JournalEntry {
 // declared — so the Handle stays healthy, unlike an actor outcome that won't decode,
 // which aborts the settle and fails it. A failure's message is recorded
 // as-is, however long, and a recorded result replays under whatever cap it was
-// recorded under, so lowering the cap never fails a Recover.
+// recorded under, so lowering the cap never fails a Recover. The invocation id's
+// own bytes the measure leaves to Append, so one long enough to use up the
+// slack the reserves leave can still fail there.
 // A failed Append also returns ErrHandleFailed, but the write may have landed anyway:
 // Recover finds out, and the service runs again only if the result isn't in the
 // journal. If another goroutine failed the Handle while this step was recording, it
@@ -422,18 +426,32 @@ func (h *Handle[S, E, C]) markSettled(id string) {
 // result", "actor done-data"), and errWhat an error outcome in the message a
 // panicking Error method settles with ("service error", "actor error").
 //
-// maxResult caps a LIVE outcome's stored size (WithMaxResultBytes): one whose JSON
-// is at or over it settles as the failure it can't escape being — the declared
-// onError routes an error wrapping ErrResultTooLarge (see resultTooLarge), which
-// escalates as an unhandled actor failure does when none is declared — before the
-// outcome drives the parent, so the kernel moves only through the failure route and
-// the journal records the refusal's message, not the outcome. The refusal precedes
-// the decode, so an oversized result never parks, and it clears the event the
-// holder keeps for the settle's absorb, because a forwardTo on the failure's
-// transition must not forward the event the outcome came in as, which is not the
-// one the refusal fires. A REPLAYED outcome is never capped: it was under the cap
-// it was recorded under, so a cap lowered after results were recorded never fails a
-// Recover. maxResult of zero caps nothing.
+// maxResult caps a LIVE outcome at its stored size (WithMaxResultBytes): the
+// size the journal holds the outcome's whole settle entry at — the marshaled
+// payload of the entry that records it (settleEntryPayload: a service's wraps
+// the outcome's JSON and its Go type, an actor's wraps the event the settle
+// routes through with them) plus the fixed shape around that payload
+// (settleEntryEnvelopeBytes). One whose entry is OVER the cap settles as the
+// failure it can't escape being — the declared onError routes an error wrapping
+// ErrResultTooLarge (see resultTooLarge), which escalates as an unhandled actor
+// failure does when none is declared — before the outcome drives the parent, so
+// the kernel moves only through the failure route and the journal records the
+// refusal's message, not the outcome. The refusal is strictly over the cap, as
+// WithMaxEventDataBytes is, so an outcome at the cap settles; the measure costs
+// one extra marshal of the entry payload per live settle under a cap — the
+// outcome's JSON is embedded verbatim, not re-encoded, and an actor's event is
+// marshaled for it — and nothing when no cap stands, since settles are not the
+// Fire hot path. The correlation id's own bytes, and any ids the Record's actor
+// sets add, are content only Append checks — the posture the Fire check takes
+// toward the actor sets — so an id long enough to use up the slack the reserves
+// leave can still fail at Append, under the failed-Append design held for #214
+// and #228. The refusal precedes the decode, so an oversized result never parks,
+// and it clears the event the holder keeps for the settle's absorb, because a
+// forwardTo on the failure's transition must not forward the event the outcome
+// came in as, which is not the one the refusal fires. A REPLAYED outcome is
+// never capped: it was under the cap it was recorded under, so a cap lowered
+// after results were recorded never fails a Recover. maxResult of zero caps
+// nothing.
 //
 // A result that won't decode, or is refused, aborts the settle with an
 // *undecodableResult before it fires anything, so no onDone or onError Assign runs;
@@ -454,8 +472,11 @@ func (h *Handle[S, E, C]) markSettled(id string) {
 // alias.
 // names is the Runner's cache every spelling the transform asks goes through (see
 // typeNames): a Runner-less caller passes nil and spells uncached, which changes
-// nothing the transform returns.
-func replayableOutcome[E comparable](decode EventDataDecoder[E], aliases map[string]string, maxResult int, names *typeNames, settled *settledJSON, what, errWhat string) func(E, any, error) (any, error, error) {
+// nothing the transform returns. entry marshals the payload of the journal entry
+// the outcome records through (settleEntryPayload), which the cap measures the
+// outcome at; a caller that caps nothing still passes one, so the measure can't
+// drift from the journal's own wire form.
+func replayableOutcome[E comparable](decode EventDataDecoder[E], aliases map[string]string, maxResult int, names *typeNames, settled *settledJSON, entry settleEntryPayload[E], what, errWhat string) func(E, any, error) (any, error, error) {
 	return func(event E, result any, err error) (any, error, error) {
 		settled.set(recordedResult{}, event)
 		if err != nil {
@@ -467,6 +488,7 @@ func replayableOutcome[E comparable](decode EventDataDecoder[E], aliases map[str
 		}
 		recorded, replay := result.(recordedResult)
 		b := []byte(recorded.raw)
+		typ := resultType(names, recorded, replay, result)
 		if !replay {
 			var jerr error
 			if b, jerr = marshalPayload(result); jerr != nil {
@@ -475,13 +497,20 @@ func replayableOutcome[E comparable](decode EventDataDecoder[E], aliases map[str
 			// An outcome too large to record settles as the failure it can't escape
 			// being, before it drives the parent (#290): the journal couldn't hold
 			// it, even parked, so the refusal's message is all there is to record.
-			// The settled holder's event clears too: the event the outcome came in
-			// as is the one the transform was handed, not the one the refusal
-			// fires, and a forwardTo on the failure's transition must forward
-			// nothing rather than that one.
-			if maxResult > 0 && len(b) >= maxResult {
-				settled.set(recordedResult{}, nil)
-				return nil, resultTooLarge(what, len(b), maxResult), nil
+			// The measure counts the outcome's JSON only as the journal holds it:
+			// wrapped in its entry's payload, beside the event an actor's settle
+			// routes through and the Go type the entry records, plus the fixed
+			// shape around the payload (settleEntryEnvelopeBytes) — and it refuses
+			// strictly over the cap, so an outcome at the cap settles. The settled
+			// holder's event clears too: the event the outcome came in as is the
+			// one the transform was handed, not the one the refusal fires, and a
+			// forwardTo on the failure's transition must forward nothing rather
+			// than that one.
+			if maxResult > 0 {
+				if size := len(entry(event, b, typ)) + settleEntryEnvelopeBytes; size > maxResult {
+					settled.set(recordedResult{}, nil)
+					return nil, resultTooLarge(what, size, maxResult), nil
+				}
 			}
 		}
 		var value any
@@ -504,20 +533,62 @@ func replayableOutcome[E comparable](decode EventDataDecoder[E], aliases map[str
 			if !replay {
 				rtype = reflect.TypeOf(result)
 			}
-			return nil, nil, &undecodableResult{raw: b, typ: resultType(names, recorded, replay, result), rtype: rtype, err: derr}
+			return nil, nil, &undecodableResult{raw: b, typ: typ, rtype: rtype, err: derr}
 		}
-		settled.set(recordedResult{raw: b, typ: resultType(names, recorded, replay, result)}, event)
+		settled.set(recordedResult{raw: b, typ: typ}, event)
 		return value, nil, nil
 	}
 }
 
 // resultTooLarge is the failure an oversized outcome settles as, wrapping
-// ErrResultTooLarge: what names the outcome ("service result", "actor done-data"),
-// size its stored size and limit the cap it is over. The message is what the journal
-// keeps, so a replay re-settles the same failure; past the journal errors.Is no
-// longer matches it, as for any settle error's message.
+// ErrResultTooLarge: what names the outcome ("service result", "actor
+// done-data"), size the size the journal holds the outcome's whole settle entry
+// at — its marshaled entry payload plus the fixed shape around it — and limit
+// the cap it is strictly over. The message is what the journal keeps, so a
+// replay re-settles the same failure; past the journal errors.Is no longer
+// matches it, as for any settle error's message.
 func resultTooLarge(what string, size, limit int) error {
-	return fmt.Errorf("%w: the %s stores as %d bytes, over the %d byte cap", ErrResultTooLarge, what, size, limit)
+	return fmt.Errorf("%w: the %s stores as %d bytes with its entry, over the %d byte cap", ErrResultTooLarge, what, size, limit)
+}
+
+// settleEntryEnvelopeBytes reserves room for the fixed shape a settle's Record
+// wraps its outcome's entry payload in: the entry's own fields — the step key
+// with its widest 19-digit ordinal, the kind, the correlationId key with its
+// quotes, the payload key — and the actor-set shapes with empty ids a settle's
+// Record can carry, 139 bytes at the worst case, which
+// TestSettleEnvelopes_CoverARealSettleRecord pins for a service's and an
+// actor's entry alike; the reserve takes more than that worst case so a small
+// drift in the fixed shape still fits it. The correlation id's own bytes, and
+// any ids the sets add, are content only Append checks, the posture the Fire
+// check takes toward the actor sets, so an id long enough to use up the slack
+// the reserves leave — here and in recordEnvelopeBytes, which covers the
+// Record's fixed fields only — can still fail at Append.
+const settleEntryEnvelopeBytes = 160
+
+// settleEntryPayload marshals the payload of the journal entry a settle records
+// an outcome through, so the settle cap can measure the outcome at exactly the
+// size the journal holds it (WithMaxResultBytes): a service's entry wraps the
+// outcome's JSON and its Go type (serviceResultPayload, as recordServiceOutcome
+// journals it); an actor's wraps the event the settle routes through with them
+// (actorMessagePayload, as actorEntry journals it), which the measure marshals
+// before the parent Fire runs. A marshal that fails returns nil, which measures
+// nothing: the entry's own recording then fails the step with the same error,
+// so nothing settles past it either way.
+type settleEntryPayload[E comparable] func(event E, b []byte, typ string) []byte
+
+// serviceSettleEntry is settleEntryPayload for a service's result entry: the
+// wire form recordServiceOutcome journals, marshaled at the settle, before the
+// step records it. The event the settle routes through rides the step's own
+// Fire, not the entry, so it measures nothing here.
+func serviceSettleEntry[E comparable](_ E, b []byte, typ string) []byte {
+	payload, err := json.Marshal(serviceResultPayload{Result: b, Type: typ})
+	if err != nil {
+		// Unreachable for the settle's own JSON — b came from marshalPayload and
+		// typ is a Go string — but the recording marshal fails the step the same
+		// way if it ever holds, so the measure needn't refuse.
+		return nil
+	}
+	return payload
 }
 
 // typedNil reports whether b, a service result's JSON, is the null of a typed nil,
