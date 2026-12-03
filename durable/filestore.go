@@ -336,9 +336,13 @@ func (fi *fileInstance) loadDispatched() error {
 
 // scanLines opens path and invokes fn for each newline-delimited line, treating a
 // missing file as empty. label names the file in any error. maxLine caps the
-// scanner's buffer, matching the writer's line limit so a journal the store wrote
-// is one it can read back. The file is closed and its read error is surfaced, so
-// a permissions or IO fault during reopen is not silently swallowed.
+// scanner's buffer at the store's line limit, so a line over the limit fails the
+// read loudly instead of coming back. The initial buffer sits inside the cap: a
+// bufio.Scanner's real ceiling is the larger of the cap and the initial buffer's
+// capacity, and it reports ErrTooLong only once a full buffer yields no token, so
+// a 64 KiB start would read every line under 64 KiB through a limit lowered below
+// it. The file is closed and its read error is surfaced, so a permissions or IO
+// fault during reopen is not silently swallowed.
 func scanLines(path, label string, maxLine int, fn func(line []byte)) (err error) {
 	f, oerr := os.Open(path)
 	if oerr != nil {
@@ -354,7 +358,7 @@ func scanLines(path, label string, maxLine int, fn func(line []byte)) (err error
 	}()
 
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), maxLine)
+	sc.Buffer(make([]byte, 0, min(64*1024, maxLine)), maxLine)
 	for sc.Scan() {
 		fn(sc.Bytes())
 	}
