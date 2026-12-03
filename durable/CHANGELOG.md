@@ -9,6 +9,21 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Added
 
+- **`WithMaxLineBytes`** makes `FileStore`'s journal-line limit configurable. The
+  limit was a fixed 16 MiB, so a host that raised `WithMaxEventDataBytes` couldn't
+  raise the line budget to match, and one that wanted a tighter line couldn't
+  lower it (#291). `Append` refuses a Record whose JSON line reaches the limit
+  with `ErrRecordTooLarge`, as at the 16 MiB default, and refuses one whose
+  idempotency-ledger line reaches it the same way, before anything is written, so
+  a lowered limit can no longer journal an over-limit idempotency key its own
+  reader would then refuse on every reopen. The reader caps its line buffer at
+  the configured value for every file it reads — the journal, the applied ledger
+  and the dispatched log alike — at a lowered limit as at a raised one, so a
+  journal written under a raised limit reads back only from a store opened with
+  at least that limit, and one opened with a smaller limit fails loudly reading a
+  longer line rather than truncating it. The limit bounds the dispatched log's
+  reads, not its writes: `MarkDispatched` appends an effect id whatever its
+  length. A non-positive limit is ignored.
 - **`WithResultTypeAlias`** tells the Runner that a service result type, or an actor
   done-data type, the journal recorded under one full Go type name now goes by another,
   so a result settled or parked under the old name, and an actor's done-data settled

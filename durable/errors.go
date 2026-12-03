@@ -56,8 +56,9 @@ var (
 
 	// ErrRecordTooLarge is reported by FileStore.Append for a Record whose journal line
 	// exceeds the store's line limit, which a later Load could not read back, even
-	// without its Snapshot. No journal line is written, but a Handle's kernel has already
-	// applied the step, so the Handle fails with ErrHandleFailed.
+	// without its Snapshot, or for one whose idempotency-ledger line exceeds it.
+	// Nothing is written, but a Handle's kernel has already applied the step, so
+	// the Handle fails with ErrHandleFailed.
 	ErrRecordTooLarge = errors.New(errorPrefix + errorRecordTooLarge)
 
 	// ErrHandleFailed is reported by a Handle's Fire, Tick, RunService, DeliverToActor
