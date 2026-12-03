@@ -23,7 +23,9 @@ type runnerConfig[S comparable, E comparable, C any] struct {
 	checkpointEvery int
 	// eventCodec reconstructs a recorded event for replay; it defaults to JSON.
 	eventCodec EventCodec[E]
-	// maxEventData caps a WithEventData payload's JSON form, in bytes.
+	// maxEventData caps a WithEventData payload, in bytes, measured as a Record
+	// stores it: a data payload's JSON form base64-encoded, an error's message
+	// as its JSON form.
 	maxEventData int
 	// eventDataDecoder rebuilds a recorded WithEventData payload; it defaults to
 	// DecodeAs[any].
