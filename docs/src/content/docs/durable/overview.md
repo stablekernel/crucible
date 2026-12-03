@@ -207,8 +207,9 @@ record, or one over `WithMaxEventDataBytes` (8 MiB by default, or half the large
 Record the Store holds when that is smaller — a Store that implements `RecordLimiter`,
 as `FileStore` does — a data payload counted as the base64 form a Record stores it as,
 an error's message as its JSON form), with `ErrEventDataEncoding`, and nothing
-applies. A Fire whose driving event and payload can't fit what such a Store holds also
-refuses, with `ErrRecordTooLarge`, before the kernel runs: nothing applies and the
-Handle stays usable, unlike the same error at `Append`, which comes after the kernel
-moved. A `FileStore` host raising the cap raises the journal-line limit to match,
-with `WithMaxLineBytes`.
+applies. A Fire whose driving event and payload can't fit what such a Store holds —
+both counted as the Record stores them, the event base64-encoded as its `Event`
+field is — also refuses, with `ErrRecordTooLarge`, before the kernel runs: nothing
+applies and the Handle stays usable, unlike the same error at `Append`, which comes
+after the kernel moved. A `FileStore` host raising the cap raises the journal-line
+limit to match, with `WithMaxLineBytes`.
