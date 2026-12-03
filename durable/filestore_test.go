@@ -666,3 +666,87 @@ func TestFileStore_WithMaxLineBytes_ExactBoundaryBothSides(t *testing.T) {
 		})
 	}
 }
+
+// TestFileStore_WithMaxLineBytes_RefusesOversizedLedgerLine proves the
+// applied-ledger line is held to the limit too: an Append whose idempotency key
+// makes a ledger line over the limit is refused with ErrRecordTooLarge before
+// anything is written, so a lowered limit can't journal a key its own reader
+// would then refuse on every reopen. The Record's journal line fits; only the
+// ledger line is over.
+func TestFileStore_WithMaxLineBytes_RefusesOversizedLedgerLine(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := durable.NewFileStore(dir, durable.WithMaxLineBytes(4096))
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	const id = durable.InstanceID("inst-key")
+	key := strings.Repeat("k", 4096)
+	if _, err = st.Append(ctx, id, recOf(0, "a"), durable.WithIdempotencyKey(key)); !errors.Is(err, durable.ErrRecordTooLarge) {
+		t.Fatalf("Append with an over-limit ledger line = %v, want ErrRecordTooLarge", err)
+	}
+	// Nothing is half-written: the refusal landed before the instance directory
+	// itself was created.
+	if _, serr := os.Stat(filepath.Dir(durable.JournalPath(dir, id))); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("instance dir after the refusal = %v, want absent", serr)
+	}
+	// The store stays usable for the instance, and a fitting Append journals and
+	// reads back.
+	if _, err = st.Append(ctx, id, recOf(0, "a")); err != nil {
+		t.Fatalf("Append after the refusal: %v", err)
+	}
+	reopened, err := durable.NewFileStore(dir, durable.WithMaxLineBytes(4096))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if _, tail, lerr := reopened.Load(ctx, id); lerr != nil || len(tail) != 1 {
+		t.Fatalf("Load = (%d records, %v), want (1, nil)", len(tail), lerr)
+	}
+}
+
+// TestFileStore_WithMaxLineBytes_LedgerLineBoundary proves the ledger line's own
+// boundary is exact: a step's default ledger entry — key, seq and the 64-hex
+// digest — lands the line at exactly the measured length, so a limit at it
+// refuses even a tiny Record (its newline would put the line past the limit),
+// and one more byte journals it and reads back.
+func TestFileStore_WithMaxLineBytes_LedgerLineBoundary(t *testing.T) {
+	ctx := context.Background()
+	// Measure step 0's ledger line from a store that wrote it, so the boundary
+	// below follows whatever the entry marshals to.
+	pdir := t.TempDir()
+	probe, err := durable.NewFileStore(pdir)
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	const probeID = durable.InstanceID("inst-probe")
+	if _, err = probe.Append(ctx, probeID, durable.Record{Step: 0}); err != nil {
+		t.Fatalf("Append: %v", err)
+	}
+	apath := filepath.Join(filepath.Dir(durable.JournalPath(pdir, probeID)), "applied.log")
+	b, err := os.ReadFile(apath)
+	if err != nil {
+		t.Fatalf("reading the applied ledger: %v", err)
+	}
+	ledgerLine := len(strings.TrimSuffix(string(b), "\n"))
+
+	atLimit := newFileStore(t, durable.WithMaxLineBytes(ledgerLine))
+	const id = durable.InstanceID("inst-boundary")
+	if _, err = atLimit.Append(ctx, id, durable.Record{Step: 0}); !errors.Is(err, durable.ErrRecordTooLarge) {
+		t.Fatalf("Append with the ledger line at the limit = %v, want ErrRecordTooLarge", err)
+	}
+	dir := t.TempDir()
+	st, err := durable.NewFileStore(dir, durable.WithMaxLineBytes(ledgerLine+1))
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	if _, err = st.Append(ctx, id, durable.Record{Step: 0}); err != nil {
+		t.Fatalf("Append with the ledger line one byte under: %v", err)
+	}
+	reopened, err := durable.NewFileStore(dir, durable.WithMaxLineBytes(ledgerLine+1))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if _, tail, lerr := reopened.Load(ctx, id); lerr != nil || len(tail) != 1 {
+		t.Fatalf("Load = (%d records, %v), want (1, nil)", len(tail), lerr)
+	}
+}

@@ -418,6 +418,19 @@ func (s *FileStore) Append(_ context.Context, id InstanceID, rec Record, opts ..
 	if len(line) >= s.cfg.maxLineBytes {
 		return 0, fmt.Errorf("%w: step %d for %q is %d bytes", ErrRecordTooLarge, rec.Step, id, len(line))
 	}
+	// The applied-ledger line is written alongside the journal line, so it is held
+	// to the same limit and checked before anything is written: an idempotency key
+	// long enough to reach the limit would otherwise be written durably and then
+	// refused by this store's own reader on every reopen.
+	seq := inst.seq + 1
+	appliedLine, err := json.Marshal(appliedEntry{Key: key, Seq: seq, Digest: digest})
+	if err != nil {
+		return 0, fmt.Errorf("durable: marshaling applied ledger for %q: %w", id, err)
+	}
+	if len(appliedLine) >= s.cfg.maxLineBytes {
+		return 0, fmt.Errorf("%w: applied ledger line for step %d for %q is %d bytes",
+			ErrRecordTooLarge, rec.Step, id, len(appliedLine))
+	}
 	if err = inst.ensureDir(); err != nil {
 		return 0, err
 	}
@@ -426,11 +439,6 @@ func (s *FileStore) Append(_ context.Context, id InstanceID, rec Record, opts ..
 		return 0, fmt.Errorf("durable: appending journal for %q: %w", id, err)
 	}
 
-	seq := inst.seq + 1
-	appliedLine, err := json.Marshal(appliedEntry{Key: key, Seq: seq, Digest: digest})
-	if err != nil {
-		return 0, fmt.Errorf("durable: marshaling applied ledger for %q: %w", id, err)
-	}
 	if err = appendLine(filepath.Join(inst.dir, appliedFile), appliedLine); err != nil {
 		return 0, fmt.Errorf("durable: appending applied ledger for %q: %w", id, err)
 	}
@@ -541,7 +549,9 @@ func (s *FileStore) Checkpoint(_ context.Context, id InstanceID, snapshot []byte
 
 // MarkDispatched records that the effects named by effectIDs have been applied
 // for the instance, appending each new id durably. It is idempotent and
-// satisfies the DispatchStore seam.
+// satisfies the DispatchStore seam. The store's line limit (WithMaxLineBytes)
+// bounds what a reopen reads from the dispatched log, not what this appends: an
+// id is written whatever its length.
 func (s *FileStore) MarkDispatched(_ context.Context, id InstanceID, effectIDs ...string) error {
 	if len(effectIDs) == 0 {
 		return nil
