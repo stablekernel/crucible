@@ -179,6 +179,20 @@ func (h *Handle[S, E, C]) drainServices() []state.JournalEntry {
 // result that won't encode runs no Assign, as one that won't decode doesn't. A KindedEffect the settle emits
 // whose payload won't marshal doesn't fail it: it is recorded by id and kind, as
 // recordEffects says, and dispatches as any effect does.
+//
+// A result over WithMaxResultBytes, measured as its stored form, settles as the
+// service's own failure instead of driving the parent: onError routes an error
+// wrapping ErrResultTooLarge — the same route any failing service takes — before any
+// onDone or onError Assign of the result runs, the Handle stays healthy, the journal
+// records the refusal's message rather than the result, and a replay re-settles the
+// same failure, so the ServiceFn never runs again. The refusal takes precedence over
+// parking: an oversized result can't be recorded even parked. An actor the settle's
+// absorb drove settling with an oversized outcome settles as that actor's own failure
+// the same way — its onError routes the refusal, or it escalates when none is
+// declared — so the Handle stays healthy, unlike an actor outcome that won't decode,
+// which aborts the settle and fails it. A failure's message is recorded
+// as-is, however long, and a recorded result replays under whatever cap it was
+// recorded under, so lowering the cap never fails a Recover.
 // A failed Append also returns ErrHandleFailed, but the write may have landed anyway:
 // Recover finds out, and the service runs again only if the result isn't in the
 // journal. If another goroutine failed the Handle while this step was recording, it
@@ -408,6 +422,19 @@ func (h *Handle[S, E, C]) markSettled(id string) {
 // result", "actor done-data"), and errWhat an error outcome in the message a
 // panicking Error method settles with ("service error", "actor error").
 //
+// maxResult caps a LIVE outcome's stored size (WithMaxResultBytes): one whose JSON
+// is at or over it settles as the failure it can't escape being — the declared
+// onError routes an error wrapping ErrResultTooLarge (see resultTooLarge), which
+// escalates as an unhandled actor failure does when none is declared — before the
+// outcome drives the parent, so the kernel moves only through the failure route and
+// the journal records the refusal's message, not the outcome. The refusal precedes
+// the decode, so an oversized result never parks, and it clears the event the
+// holder keeps for the settle's absorb, because a forwardTo on the failure's
+// transition must not forward the event the outcome came in as, which is not the
+// one the refusal fires. A REPLAYED outcome is never capped: it was under the cap
+// it was recorded under, so a cap lowered after results were recorded never fails a
+// Recover. maxResult of zero caps nothing.
+//
 // A result that won't decode, or is refused, aborts the settle with an
 // *undecodableResult before it fires anything, so no onDone or onError Assign runs;
 // serviceStep sees it in the settle's FireResult.Err and parks the result, an actor
@@ -428,7 +455,7 @@ func (h *Handle[S, E, C]) markSettled(id string) {
 // names is the Runner's cache every spelling the transform asks goes through (see
 // typeNames): a Runner-less caller passes nil and spells uncached, which changes
 // nothing the transform returns.
-func replayableOutcome[E comparable](decode EventDataDecoder[E], aliases map[string]string, names *typeNames, settled *settledJSON, what, errWhat string) func(E, any, error) (any, error, error) {
+func replayableOutcome[E comparable](decode EventDataDecoder[E], aliases map[string]string, maxResult int, names *typeNames, settled *settledJSON, what, errWhat string) func(E, any, error) (any, error, error) {
 	return func(event E, result any, err error) (any, error, error) {
 		settled.set(recordedResult{}, event)
 		if err != nil {
@@ -444,6 +471,17 @@ func replayableOutcome[E comparable](decode EventDataDecoder[E], aliases map[str
 			var jerr error
 			if b, jerr = marshalPayload(result); jerr != nil {
 				return nil, nil, &undecodableResult{err: fmt.Errorf("%s won't encode: %w", what, jerr)}
+			}
+			// An outcome too large to record settles as the failure it can't escape
+			// being, before it drives the parent (#290): the journal couldn't hold
+			// it, even parked, so the refusal's message is all there is to record.
+			// The settled holder's event clears too: the event the outcome came in
+			// as is the one the transform was handed, not the one the refusal
+			// fires, and a forwardTo on the failure's transition must forward
+			// nothing rather than that one.
+			if maxResult > 0 && len(b) >= maxResult {
+				settled.set(recordedResult{}, nil)
+				return nil, resultTooLarge(what, len(b), maxResult), nil
 			}
 		}
 		var value any
@@ -471,6 +509,15 @@ func replayableOutcome[E comparable](decode EventDataDecoder[E], aliases map[str
 		settled.set(recordedResult{raw: b, typ: resultType(names, recorded, replay, result)}, event)
 		return value, nil, nil
 	}
+}
+
+// resultTooLarge is the failure an oversized outcome settles as, wrapping
+// ErrResultTooLarge: what names the outcome ("service result", "actor done-data"),
+// size its stored size and limit the cap it is over. The message is what the journal
+// keeps, so a replay re-settles the same failure; past the journal errors.Is no
+// longer matches it, as for any settle error's message.
+func resultTooLarge(what string, size, limit int) error {
+	return fmt.Errorf("%w: the %s stores as %d bytes, over the %d byte cap", ErrResultTooLarge, what, size, limit)
 }
 
 // typedNil reports whether b, a service result's JSON, is the null of a typed nil,

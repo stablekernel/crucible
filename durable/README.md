@@ -234,6 +234,20 @@ applies and the Handle stays usable, unlike the same error at `Append`, which co
 after the kernel moved. A `FileStore` host raising the cap raises the journal-line
 limit to match, with `WithMaxLineBytes`.
 
+A settled outcome — a service's result, an actor's done-data — is capped the same
+way, by `WithMaxResultBytes`: measured as the JSON the journal keeps, an outcome
+over the cap settles as the service's or actor's own failure, so the refusal is
+decided before it drives the parent. The declared `onError` routes an error wrapping
+`ErrResultTooLarge` — escalating, as an unhandled actor failure does, when none is
+declared — the Handle stays healthy, the journal records the refusal's message
+rather than the outcome, and a replay re-settles the same failure, so the service
+or actor never runs again. The cap defaults to the largest Record the Store accepts
+less the entry's envelope (no cap for a Store that reports none), covers a live
+outcome only — a recorded one replays under whatever cap it was recorded under —
+and never caps a failure's message. An actor's message to its parent and the
+Entries and Effects a step adds past the event and payload are still checked only
+at `Append`.
+
 ## Performance
 
 Indicative hot-path numbers (Apple Silicon dev machine, `go test -bench`):

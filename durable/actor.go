@@ -137,6 +137,17 @@ type actorMessagePayload struct {
 // the actor can run again. The Handle stays failed: Recover with a decoder that
 // decodes the payload, then deliver the event again, and the actor re-runs.
 //
+// Done-data over WithMaxResultBytes, measured as its stored form, settles as the
+// actor's own failure instead of driving the parent: the declared onError routes an
+// error wrapping ErrResultTooLarge — escalating, as any unhandled actor failure
+// does, when none is declared — before any onDone or onError Assign of the outcome
+// runs, the Handle stays healthy, the journal records the refusal's message rather
+// than the done-data, and a replay re-settles the same failure, so the actor never
+// re-runs. A settle a Fire, Tick or RunService drove refuses the same way. An
+// actor's error message and a message it sends the parent are recorded as-is,
+// however long, and a recorded outcome replays under whatever cap it was recorded
+// under, so lowering the cap never fails a Recover.
+//
 // It returns whether the actor was found running: false for a ref that names no live
 // actor (already settled, stopped, or never spawned), or false and an error when no
 // palette is wired, the Handle has failed, or ctx ended before the delivery. A
@@ -416,7 +427,9 @@ func replayActorData[E comparable](mp actorMessagePayload, event E, decode Event
 	}
 	// The transform decodes the recorded JSON for the onDone event, as it did live,
 	// and holds the decoder to the recorded type. An abort is the decode's refusal.
-	out, _, abort := replayableOutcome(decode, aliases, names, nil, "actor done-data", "actor error")(event, recordedResult{raw: mp.Data, typ: mp.Type}, nil)
+	// No cap: a recorded outcome was under the cap it was recorded under, so the
+	// transform never refuses one here (see replayableOutcome).
+	out, _, abort := replayableOutcome(decode, aliases, 0, names, nil, "actor done-data", "actor error")(event, recordedResult{raw: mp.Data, typ: mp.Type}, nil)
 	if abort != nil {
 		return nil, abort
 	}

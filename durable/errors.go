@@ -17,6 +17,7 @@ const (
 	errorStepOutOfRange         = "time-travel step out of range"
 	errorEventDataEncoding      = "event data can't be recorded"
 	errorRecordTooLarge         = "record too large for the journal"
+	errorResultTooLarge         = "result too large to record"
 	errorHandleFailed           = "handle is out of step with the journal"
 	errorReentrantStep          = "step called from inside a step on the same handle"
 )
@@ -65,6 +66,18 @@ var (
 	// applied, and the Handle stays usable. That earlier refusal doesn't match
 	// ErrHandleFailed, so a caller can tell it from the Append report, which does.
 	ErrRecordTooLarge = errors.New(errorPrefix + errorRecordTooLarge)
+
+	// ErrResultTooLarge is the failure an oversized settled outcome routes in place
+	// of the outcome itself: a service result or an actor's done-data whose stored
+	// form is over WithMaxResultBytes can't be journaled, even parked, so the settle
+	// routes it through the declared onError — escalating, as an unhandled actor
+	// failure does, when none is declared — before the outcome drives the parent.
+	// Nothing of the outcome applied; the Handle stays healthy; the journal records
+	// the failure's message, which a replay re-settles. Live, the error the settle
+	// routes wraps this sentinel, so errors.Is matches it through a ServiceRunner's
+	// or ActorSystem's LastError; past the journal only the message survives, as for
+	// any settle error.
+	ErrResultTooLarge = errors.New(errorPrefix + errorResultTooLarge)
 
 	// ErrHandleFailed is reported by a Handle's Fire, Tick, RunService, DeliverToActor
 	// and View, on the call that failed the Handle and every later one. It wraps the

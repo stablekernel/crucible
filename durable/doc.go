@@ -55,9 +55,15 @@
 // name, or JSON's generic form, so settle parked results before moving or renaming
 // that type, or tell the Runner what the recorded name now means with
 // WithResultTypeAlias; after a move without an alias, only a decoder that returns the
-// generic form settles them.
+// generic form settles them. A result over WithMaxResultBytes never gets that far:
+// it settles as the service's failure instead — onError routes an error wrapping
+// ErrResultTooLarge before the result drives the parent, the Handle stays healthy,
+// the journal records the refusal's message rather than the result, and a replay
+// re-settles the same failure, so the ServiceFn never runs again.
 // A Fire or timer that leaves the state that declares the service stops it and
-// discards the parked result. A service error stays message-only. Register the decoder before recording results: replay decodes the
+// discards the parked result. A service error stays message-only, however long, and
+// a recorded result replays under whatever cap it was recorded under, so lowering
+// the cap never fails a Recover. Register the decoder before recording results: replay decodes the
 // journal with the recovering Runner's decoder, held to the Go type the service
 // returned, which every settle records, so a decoder changed after results were
 // recorded to return another type fails Recover, unless it returns JSON's generic form
@@ -68,7 +74,11 @@
 // the parent's onDone event it arrives as the decoder's type, and without one in JSON's
 // generic form, held to the recorded Go type, which an alias from WithResultTypeAlias
 // can rename as a service result's. An actor's error is message-only too, and one whose
-// Error method panics settles with a message saying so. An actor outcome is never
+// Error method panics settles with a message saying so. Done-data over
+// WithMaxResultBytes settles as the actor's failure the same way a service's result
+// does: the declared onError routes an error wrapping ErrResultTooLarge — escalating,
+// as an unhandled actor failure does, when none is declared — before the outcome
+// drives the parent, and the journal records the refusal's message. An actor outcome is never
 // parked: done-data that won't decode, or decodes as a type other than the actor
 // produced, fails the Handle — the delivery, or the Fire, Tick or RunService whose
 // absorb drove the settle. The Fire, Tick and
