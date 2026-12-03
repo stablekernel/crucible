@@ -489,6 +489,13 @@ func (s *FileStore) LastStep(_ context.Context, id InstanceID) (int, bool, error
 	return inst.maxStep, inst.maxStep != noRecord, nil
 }
 
+// MaxRecordBytes returns the store's configured line limit: the largest size, in
+// bytes, of a Record's JSON line Append accepts — one at or above it is refused
+// with ErrRecordTooLarge — so FileStore is a RecordLimiter a Runner consults at
+// NewRunner to keep its Fires inside what the store holds. It follows
+// WithMaxLineBytes, as Append and the loaders do.
+func (s *FileStore) MaxRecordBytes() int { return s.cfg.maxLineBytes }
+
 // Checkpoint implements Store. It atomically persists snapshot at throughStep
 // (temp+rename) and compacts the on-disk journal to only the post-checkpoint
 // tail. throughStep must advance beyond the current checkpoint.

@@ -9,6 +9,25 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Added
 
+- **`RecordLimiter`, and a pre-kernel check against what the Store holds.**
+  `WithMaxEventDataBytes` capped the payload alone, so a Record could still exceed
+  a store's limit through its Event, and the refusal landed at `Append`, after the
+  kernel had moved, failing the Handle (#289). A `Store` can now say what it holds
+  by implementing the optional `RecordLimiter` interface — `FileStore` does, from
+  its line limit — and the Runner consults it two ways: at `NewRunner` the
+  event-data cap defaults to 8 MiB, or half the largest Record the Store holds when
+  that is smaller, and an option-set cap above what the Store holds is not clamped
+  but documented, because every `Fire` checks its driving event and payload against
+  the limit before the kernel runs. A Fire that can't fit refuses with
+  `ErrRecordTooLarge` — nothing applied, the Handle usable — which, unlike the same
+  sentinel at `Append`, doesn't match `ErrHandleFailed`, so a caller can tell the
+  two apart. The event is marshaled once before the kernel runs its own marshal,
+  to size it as the Record holds it — base64-encoded, about 4/3 the JSON — and a
+  Store that reports no limit pays nothing. The Entries and Effects a
+  step adds past the event and payload exist only after the kernel runs, so they
+  stay checked at `Append` alone, as before. `FileStore.MaxRecordBytes` is the new
+  method; **for Store authors:** implementing `RecordLimiter` is optional, as
+  `StepReporter` is.
 - **`WithMaxLineBytes`** makes `FileStore`'s journal-line limit configurable. The
   limit was a fixed 16 MiB, so a host that raised `WithMaxEventDataBytes` couldn't
   raise the line budget to match, and one that wanted a tighter line couldn't
