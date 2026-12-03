@@ -137,6 +137,21 @@ type actorMessagePayload struct {
 // the actor can run again. The Handle stays failed: Recover with a decoder that
 // decodes the payload, then deliver the event again, and the actor re-runs.
 //
+// Done-data over WithMaxResultBytes, measured as its stored form — the payload
+// of the journal entry that records it, with the event the settle routes
+// through and its Go type, plus the entry's fixed shape — settles as the
+// actor's own failure instead of driving the parent: the declared onError
+// routes an error wrapping ErrResultTooLarge — escalating, as any unhandled
+// actor failure does, when none is declared — before any onDone or onError
+// Assign of the outcome runs, the Handle stays healthy, the journal records the
+// refusal's message rather than the done-data, and a replay re-settles the same
+// failure, so the actor never re-runs. A settle a Fire, Tick or RunService
+// drove refuses the same way. An actor's error message and a message it sends
+// the parent are recorded as-is, however long, and a recorded outcome replays
+// under whatever cap it was recorded under, so lowering the cap never fails a
+// Recover. The actor id's own bytes the measure leaves to Append, so one long
+// enough to use up the slack the reserves leave can still fail there.
+//
 // It returns whether the actor was found running: false for a ref that names no live
 // actor (already settled, stopped, or never spawned), or false and an error when no
 // palette is wired, the Handle has failed, or ctx ended before the delivery. A
@@ -270,6 +285,43 @@ func (h *Handle[S, E, C]) ActorRef(id string) (state.ActorRef, bool) {
 		return state.ActorRef{}, false
 	}
 	return h.actors.Ref(id)
+}
+
+// actorSettleEntry is settleEntryPayload for an actor's done-data entry: the
+// wire form actorEntry journals — the event the settle routes through, the
+// done-data the transform decoded, its Go type and the hasData mark — marshaled
+// at the settle, before the parent Fire runs, from the event the transform was
+// handed, which is the one the settle routes through (rawEventJSON). The entry
+// the journal records takes the bytes the parent Fire's own trace produced, so
+// the measure and the record agree on every deterministic event.
+func actorSettleEntry[E comparable](event E, b []byte, typ string) []byte {
+	payload, err := json.Marshal(actorMessagePayload{Event: rawEventJSON(event), Data: b, Type: typ, HasData: true})
+	if err != nil {
+		// Unreachable for the settle's own JSON — b came from marshalPayload and
+		// typ is a Go string — but the recording marshal fails the step the same
+		// way if it ever holds, so the measure needn't refuse.
+		return nil
+	}
+	return payload
+}
+
+// rawEventJSON returns the event's JSON form — the same bytes the kernel's trace
+// records and an actor settle's entry holds as its Event — or nil when the event
+// has none: a marshal error, or a custom MarshalJSON that panics, which the
+// kernel's own marshal then surfaces where it always has, as the Fire check's
+// storedEventSize puts it. Only the settle cap's measure calls it, before the
+// parent Fire runs; the journal's entry takes the bytes the kernel recorded.
+func rawEventJSON[E comparable](event E) (b []byte) {
+	defer func() {
+		if recover() != nil {
+			b = nil
+		}
+	}()
+	b, err := json.Marshal(event)
+	if err != nil {
+		return nil
+	}
+	return b
 }
 
 // recordParentFires builds the JournalActorMessage entries for the parent Fires an
@@ -416,7 +468,9 @@ func replayActorData[E comparable](mp actorMessagePayload, event E, decode Event
 	}
 	// The transform decodes the recorded JSON for the onDone event, as it did live,
 	// and holds the decoder to the recorded type. An abort is the decode's refusal.
-	out, _, abort := replayableOutcome(decode, aliases, names, nil, "actor done-data", "actor error")(event, recordedResult{raw: mp.Data, typ: mp.Type}, nil)
+	// No cap: a recorded outcome was under the cap it was recorded under, so the
+	// transform never refuses one here (see replayableOutcome).
+	out, _, abort := replayableOutcome(decode, aliases, 0, names, nil, actorSettleEntry[E], "actor done-data", "actor error")(event, recordedResult{raw: mp.Data, typ: mp.Type}, nil)
 	if abort != nil {
 		return nil, abort
 	}
