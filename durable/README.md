@@ -110,7 +110,8 @@ Two stdlib-only reference implementations ship in-tree:
 - **`FileStore`** (`NewFileStore`): on-disk, a directory of per-instance
   subdirectories, each an append-only journal, an atomic checkpoint, an
   idempotency ledger, a dispatched-effect log and, once fenced, a `fence` file.
-  `Append` refuses a Record over its 16 MiB line limit with `ErrRecordTooLarge`.
+  `Append` refuses a Record over its journal-line limit — 16 MiB by default,
+  configurable with `WithMaxLineBytes` — with `ErrRecordTooLarge`.
   Each append flushes to stable storage; each checkpoint uses
   write-temp-plus-rename for crash-safe atomicity.
   Use it for durability across restarts without a database.

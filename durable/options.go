@@ -154,13 +154,41 @@ func resolveMemStore(opts ...MemStoreOption) memStoreConfig {
 // retention) arrive as additive options rather than new positional parameters.
 type FileStoreOption func(*fileStoreConfig)
 
-// fileStoreConfig holds resolved FileStoreOption state. It is presently empty:
-// the working baseline (per-record fsync durability, atomic checkpoints) needs no
-// tuning, and the type reserves a stable seam for additive options.
-type fileStoreConfig struct{}
+// fileStoreConfig holds resolved FileStoreOption state.
+type fileStoreConfig struct {
+	// maxLineBytes bounds a single journal or ledger line, in bytes, so a corrupt
+	// length can't exhaust memory: the writer refuses a Record whose JSON line
+	// reaches it (ErrRecordTooLarge), and the reader caps its line buffer at it,
+	// so a journal written under the limit reads back. resolveFileStore fills the
+	// default; WithMaxLineBytes sets it.
+	maxLineBytes int
+}
+
+// defaultLineBytes is the line limit a FileStore works at with no option
+// supplied: 16 MiB, which leaves the default WithMaxEventDataBytes payload and
+// the rest of a Record room in a line, and still bounds what one corrupt length
+// can cost.
+const defaultLineBytes = 16 * 1024 * 1024
+
+// WithMaxLineBytes sets the largest single journal line, in bytes, that
+// NewFileStore writes and reads. Append refuses a Record whose JSON line reaches
+// the limit with ErrRecordTooLarge, as it does at the 16 MiB default, and the
+// reader's line buffer follows the configured value, so a journal written under a
+// raised limit reads back only from a store opened with at least that limit: one
+// opened with a smaller limit fails loudly reading a longer line rather than
+// truncating it. The limit bounds the journal, the applied ledger and the
+// dispatched log alike. Raise it to match a raised WithMaxEventDataBytes, or
+// lower it for a tighter line budget. A non-positive n is ignored.
+func WithMaxLineBytes(n int) FileStoreOption {
+	return func(c *fileStoreConfig) {
+		if n > 0 {
+			c.maxLineBytes = n
+		}
+	}
+}
 
 func resolveFileStore(opts ...FileStoreOption) fileStoreConfig {
-	var c fileStoreConfig
+	c := fileStoreConfig{maxLineBytes: defaultLineBytes}
 	for _, opt := range opts {
 		opt(&c)
 	}

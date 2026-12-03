@@ -1,10 +1,12 @@
 package durable_test
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stablekernel/crucible/durable"
@@ -402,10 +404,144 @@ func TestFileStore_UnsafeInstanceID(t *testing.T) {
 	}
 }
 
-// TestFileStore_NewFileStore_WithNoOptions confirms construction with an explicit
-// (currently no-op) option resolves to a ready store.
+// TestFileStore_NewFileStore_WithNoOptions confirms construction with no option
+// supplied resolves to a ready store at the defaults.
 func TestFileStore_NewFileStore_WithNoOptions(t *testing.T) {
 	if _, err := durable.NewFileStore(t.TempDir()); err != nil {
 		t.Fatalf("NewFileStore: %v", err)
+	}
+}
+
+// TestFileStore_WithMaxLineBytes_RaisedLimitJournalsAndReadsBack proves a host that
+// raises the line limit gets both halves of it: Append journals a Record whose line
+// passes the raised limit but not the 16 MiB default, and a store reopened with the
+// same limit reads the line back, where one opened at the default fails loudly
+// rather than truncating it (#291).
+func TestFileStore_WithMaxLineBytes_RaisedLimitJournalsAndReadsBack(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := durable.NewFileStore(dir, durable.WithMaxLineBytes(32<<20))
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	r := durable.NewRunner(linearMachine(), st,
+		durable.WithMaxEventDataBytes[string, string, *runCtx](24<<20))
+	const id = durable.InstanceID("big")
+	h, err := r.Start(ctx, id, &runCtx{}, state.WithInitialState("idle"))
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	// 14 MiB of JSON stores as about 18.7 MiB base64: under the 24 MiB payload cap
+	// and the 32 MiB line, over the 16 MiB default line.
+	payload := strings.Repeat("a", 14<<20)
+	if _, err = h.Fire(ctx, "go", state.WithEventData(payload)); err != nil {
+		t.Fatalf("Fire: %v", err)
+	}
+	if n := tailLen(t, st, id); n != 1 {
+		t.Fatalf("records = %d, want 1", n)
+	}
+
+	reopened, err := durable.NewFileStore(dir, durable.WithMaxLineBytes(32<<20))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	_, tail, err := reopened.Load(ctx, id)
+	if err != nil || len(tail) != 1 {
+		t.Fatalf("Load = (%d records, %v), want (1, nil)", len(tail), err)
+	}
+	if want := `"` + payload + `"`; string(tail[0].EventData) != want {
+		t.Fatal("journal holds a different payload than the one Fire accepted")
+	}
+	recovered, err := durable.Recover(ctx, linearMachine(), reopened, id,
+		durable.WithMaxEventDataBytes[string, string, *runCtx](24<<20))
+	if err != nil {
+		t.Fatalf("Recover: %v", err)
+	}
+	if live, got := handleSnapshot(t, h), handleSnapshot(t, recovered); got != live {
+		t.Fatalf("recovered instance differs from live:\n live: %s\n got:  %s", live, got)
+	}
+
+	// The reader follows the configured limit too: at the default the same journal
+	// fails loudly instead of handing back a truncated line.
+	defaulted, err := durable.NewFileStore(dir)
+	if err != nil {
+		t.Fatalf("reopen at the default: %v", err)
+	}
+	if _, _, err = defaulted.Load(ctx, id); !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("Load at the default limit = %v, want a too-long-line refusal", err)
+	}
+}
+
+// TestFileStore_WithMaxLineBytes_BoundaryAtTheLimit proves the configured limit is
+// exact: a Record whose JSON line is one byte under it appends and reads back, and
+// one at it is refused, as the 16 MiB default refuses one at it.
+func TestFileStore_WithMaxLineBytes_BoundaryAtTheLimit(t *testing.T) {
+	ctx := context.Background()
+	rec := durable.Record{Step: 0, Event: []byte(`"go"`), EventData: []byte(strings.Repeat("a", 64))}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatalf("marshaling the record: %v", err)
+	}
+	dir := t.TempDir()
+	st, err := durable.NewFileStore(dir, durable.WithMaxLineBytes(len(line)+1))
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	const id = durable.InstanceID("p-1")
+	if _, err = st.Append(ctx, id, rec); err != nil {
+		t.Fatalf("Append one byte under the limit: %v", err)
+	}
+	reopened, err := durable.NewFileStore(dir, durable.WithMaxLineBytes(len(line)+1))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if _, tail, lerr := reopened.Load(ctx, id); lerr != nil || len(tail) != 1 {
+		t.Fatalf("Load = (%d records, %v), want (1, nil)", len(tail), lerr)
+	}
+	atLimit := newFileStore(t, durable.WithMaxLineBytes(len(line)))
+	if _, err = atLimit.Append(ctx, id, rec); !errors.Is(err, durable.ErrRecordTooLarge) {
+		t.Fatalf("Append at the limit = %v, want ErrRecordTooLarge", err)
+	}
+}
+
+// TestFileStore_WithMaxLineBytes_LoweredLimitRefuses proves a host can lower the
+// line budget: a Record that fits the default is refused under it, and one that fits
+// still journals and reads back.
+func TestFileStore_WithMaxLineBytes_LoweredLimitRefuses(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := durable.NewFileStore(dir, durable.WithMaxLineBytes(4096))
+	if err != nil {
+		t.Fatalf("NewFileStore: %v", err)
+	}
+	const id = durable.InstanceID("p-1")
+	if _, err = st.Append(ctx, id, durable.Record{Step: 0, EventData: make([]byte, 8192)}); !errors.Is(err, durable.ErrRecordTooLarge) {
+		t.Fatalf("Append over the lowered limit = %v, want ErrRecordTooLarge", err)
+	}
+	if _, err = st.Append(ctx, id, durable.Record{Step: 0, Event: []byte(`"go"`)}); err != nil {
+		t.Fatalf("Append under the lowered limit: %v", err)
+	}
+	reopened, err := durable.NewFileStore(dir, durable.WithMaxLineBytes(4096))
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	if _, tail, lerr := reopened.Load(ctx, id); lerr != nil || len(tail) != 1 {
+		t.Fatalf("Load = (%d records, %v), want (1, nil)", len(tail), lerr)
+	}
+}
+
+// TestFileStore_WithMaxLineBytes_NonPositiveKeepsTheDefault proves a non-positive
+// limit is ignored, as WithMaxEventDataBytes ignores one: the 16 MiB default stands.
+func TestFileStore_WithMaxLineBytes_NonPositiveKeepsTheDefault(t *testing.T) {
+	ctx := context.Background()
+	for _, n := range []int{0, -1} {
+		st := newFileStore(t, durable.WithMaxLineBytes(n))
+		const id = durable.InstanceID("p-1")
+		if _, err := st.Append(ctx, id, durable.Record{Step: 0, EventData: make([]byte, 13<<20)}); !errors.Is(err, durable.ErrRecordTooLarge) {
+			t.Fatalf("WithMaxLineBytes(%d): Append = %v, want ErrRecordTooLarge at the default", n, err)
+		}
+		if _, err := st.Append(ctx, id, durable.Record{Step: 0}); err != nil {
+			t.Fatalf("WithMaxLineBytes(%d): small Append = %v, want nil", n, err)
+		}
 	}
 }
