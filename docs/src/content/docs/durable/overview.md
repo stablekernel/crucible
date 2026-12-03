@@ -115,7 +115,10 @@ new owner has written. `FileStore` fencing holds only within one open store.
 `WithOwnerFence` sets the token a `Runner` carries on every `Append` and
 `Checkpoint`. `Append` also rejects a different record at a recorded step with
 `ErrStepConflict`. An out-of-tree `Store` reads the token with `AppendFence` and
-`CheckpointFence`.
+`CheckpointFence`. A `Store` with a size limit can say what it holds by implementing
+`RecordLimiter`, as `FileStore` does from its line limit: a `Runner` then defaults
+`WithMaxEventDataBytes` inside it and refuses, before the kernel runs, a Fire whose
+event and payload can't fit.
 
 Persistent database backends (PostgreSQL, DynamoDB, and the like) implement
 `Store` out of tree, so their drivers never burden this module's dependency or
@@ -200,7 +203,12 @@ event, for example `durable.DecodeAs[Order]`. Without one, a payload decodes as 
 form, so `Handle.Fire` refuses a struct or an integer rather than hand the reducer a map
 or a `float64`. An error stays an error with the same message, with any invalid UTF-8
 replaced. `Handle.Fire` refuses a payload that decodes as a different type, one it can't
-record, or one over `WithMaxEventDataBytes` (8 MiB by default; a data payload counted
-as the base64 form a Record stores it as, an error's message as its JSON form), with
-`ErrEventDataEncoding`, and nothing applies. A `FileStore` host raising the cap
-raises the journal-line limit to match, with `WithMaxLineBytes`.
+record, or one over `WithMaxEventDataBytes` (8 MiB by default, or half the largest
+Record the Store holds when that is smaller — a Store that implements `RecordLimiter`,
+as `FileStore` does — a data payload counted as the base64 form a Record stores it as,
+an error's message as its JSON form), with `ErrEventDataEncoding`, and nothing
+applies. A Fire whose driving event and payload can't fit what such a Store holds also
+refuses, with `ErrRecordTooLarge`, before the kernel runs: nothing applies and the
+Handle stays usable, unlike the same error at `Append`, which comes after the kernel
+moved. A `FileStore` host raising the cap raises the journal-line limit to match,
+with `WithMaxLineBytes`.
