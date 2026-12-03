@@ -217,7 +217,8 @@ type Store interface {
 	// appended in increasing Step order; an out-of-order Step is rejected with
 	// ErrStepOutOfOrder. A fence token below the highest seen is rejected with
 	// ErrFenced. A Store with a size limit reports a Record over it, as FileStore does
-	// with ErrRecordTooLarge.
+	// with ErrRecordTooLarge; one that can say what it holds implements RecordLimiter,
+	// which a Runner checks before the kernel runs.
 	Append(ctx context.Context, id InstanceID, rec Record, opts ...AppendOption) (seq int64, err error)
 
 	// Load returns the instance's latest checkpoint Snapshot bytes (nil if the
@@ -246,4 +247,20 @@ type StepReporter interface {
 	// tail, and false when it holds none. Recover calls it only for an instance Load just
 	// found, and fails on any error it returns.
 	LastStep(ctx context.Context, id InstanceID) (step int, ok bool, err error)
+}
+
+// RecordLimiter is an optional Store capability: the largest Record, in bytes as the
+// Store holds it, that Append accepts. A Runner asks for it once, at NewRunner, to
+// default WithMaxEventDataBytes inside what the Store holds and to refuse — before
+// the kernel runs, nothing applied and the Handle usable — a Fire whose driving
+// event and payload already can't fit, where the Store's own refusal at Append
+// comes after the kernel moved and fails the Handle. FileStore implements it from
+// its line limit; MemStore doesn't, and a RecordLimiter reporting a non-positive
+// limit reports none.
+type RecordLimiter interface {
+	// MaxRecordBytes returns the largest size, in bytes, of a Record's stored form
+	// the Store accepts, with a Record at or above it refused (FileStore reports
+	// ErrRecordTooLarge). It doesn't vary per call: the Runner reads it once, at
+	// NewRunner.
+	MaxRecordBytes() int
 }

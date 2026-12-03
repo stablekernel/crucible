@@ -25,7 +25,8 @@ type runnerConfig[S comparable, E comparable, C any] struct {
 	eventCodec EventCodec[E]
 	// maxEventData caps a WithEventData payload, in bytes, measured as a Record
 	// stores it: a data payload's JSON form base64-encoded, an error's message
-	// as its JSON form.
+	// as its JSON form. Zero until NewRunner resolves the default against the
+	// Store (see defaultMaxEventDataBytes); WithMaxEventDataBytes sets it.
 	maxEventData int
 	// eventDataDecoder rebuilds a recorded WithEventData payload; it defaults to
 	// DecodeAs[any].
@@ -175,20 +176,26 @@ func WithEffectHandler[S comparable, E comparable, C any](h EffectHandler) Optio
 	}
 }
 
-// defaultMaxEventDataBytes keeps a payload alone inside FileStore's 16 MiB journal line,
-// counted as a Record stores it: its JSON form base64-encoded.
+// defaultMaxEventDataBytes keeps a payload alone inside half of FileStore's 16 MiB
+// journal line, counted as a Record stores it: its JSON form base64-encoded.
+// NewRunner halves it for a Store whose RecordLimiter reports a smaller limit.
 const defaultMaxEventDataBytes = 8 << 20
 
 // WithMaxEventDataBytes sets the largest state.WithEventData payload Handle.Fire
 // accepts, measured as a Record stores it: its JSON form base64-encoded, about
 // 4/3 the JSON, in the quotes Record.EventData's encoding wraps it in; for an
 // error, its message's JSON form. A larger one refuses the Fire with
-// ErrEventDataEncoding before the kernel runs. It defaults to 8 MiB, which leaves a
-// payload room in FileStore's journal line; raise it for a Store with no such
-// limit, or raise FileStore's line limit to match with WithMaxLineBytes. The cap
-// covers the payload only, so a Record can still exceed a line with its Event,
-// Entries or Effects, and FileStore then reports ErrRecordTooLarge
-// after the kernel ran. A non-positive n is ignored.
+// ErrEventDataEncoding before the kernel runs. It defaults to 8 MiB, or half the
+// largest Record the Store holds when that is smaller — for a Store that says what
+// it holds through RecordLimiter, as FileStore does — either way leaving a payload
+// room in FileStore's journal line; raise it for a Store with no such limit, or
+// raise FileStore's line limit to match with WithMaxLineBytes. A cap
+// above what the Store holds is not clamped: each Fire's driving event and payload
+// are still checked against what the Store holds, and a Fire that can't fit refuses
+// with ErrRecordTooLarge before the kernel runs, nothing applied. The cap covers
+// the payload only, so a Record can still exceed a line with its Entries or
+// Effects, and FileStore then reports ErrRecordTooLarge after the kernel ran. A
+// non-positive n is ignored.
 func WithMaxEventDataBytes[S comparable, E comparable, C any](n int) Option[S, E, C] {
 	return func(c *runnerConfig[S, E, C]) {
 		if n > 0 {
@@ -315,13 +322,14 @@ func WithOwnerFence[S comparable, E comparable, C any](token int64) Option[S, E,
 	}
 }
 
-// resolveRunner folds opts over the working-baseline defaults.
+// resolveRunner folds opts over the working-baseline defaults. maxEventData is the
+// one default it leaves unresolved: it depends on what the Store holds, so
+// NewRunner sets it (StateAt replays recorded steps and caps nothing); zero until
+// then.
 func resolveRunner[S comparable, E comparable, C any](opts ...Option[S, E, C]) runnerConfig[S, E, C] {
 	c := runnerConfig[S, E, C]{
 		eventCodec: jsonEventCodec[E]{},
 		clock:      state.SystemClock(),
-
-		maxEventData: defaultMaxEventDataBytes,
 	}
 	for _, opt := range opts {
 		opt(&c)
