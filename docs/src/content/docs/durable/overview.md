@@ -100,7 +100,10 @@ Two stdlib-only reference implementations ship in-tree:
 - **`FileStore`** (`NewFileStore`): on-disk, a directory of per-instance
   subdirectories, each an append-only journal, an atomic checkpoint, an
   idempotency ledger, a dispatched-effect log and, once fenced, a `fence` file.
-  `Append` refuses a Record over its 16 MiB line limit with `ErrRecordTooLarge`.
+  `Append` refuses a Record over its journal-line limit — 16 MiB by default,
+  configurable with `WithMaxLineBytes` — with `ErrRecordTooLarge`, refuses an
+  idempotency-key ledger line over it the same way, and a reopen fails loudly on
+  a line over the limit in the journal, the ledger or the dispatched log.
   Each append flushes to stable storage; each checkpoint uses
   write-temp-plus-rename for crash-safe atomicity.
   Use it for durability across restarts without a database.
@@ -199,4 +202,5 @@ or a `float64`. An error stays an error with the same message, with any invalid 
 replaced. `Handle.Fire` refuses a payload that decodes as a different type, one it can't
 record, or one over `WithMaxEventDataBytes` (8 MiB by default; a data payload counted
 as the base64 form a Record stores it as, an error's message as its JSON form), with
-`ErrEventDataEncoding`, and nothing applies.
+`ErrEventDataEncoding`, and nothing applies. A `FileStore` host raising the cap
+raises the journal-line limit to match, with `WithMaxLineBytes`.

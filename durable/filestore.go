@@ -70,7 +70,8 @@ type FileStore struct {
 type fileInstance struct {
 	mu sync.Mutex
 
-	dir string
+	dir     string
+	maxLine int // the store's configured line limit, which the loaders cap their scanners at
 
 	// loaded is set once the index has been reconstructed from disk, guarding the
 	// one-time load under mu so concurrent first-accessers serialize rather than
@@ -155,6 +156,7 @@ func (s *FileStore) instance(id InstanceID) (*fileInstance, bool, error) {
 	if !ok {
 		inst = &fileInstance{
 			dir:         instanceDir(s.root, id),
+			maxLine:     s.cfg.maxLineBytes,
 			throughStep: noCheckpoint,
 			maxStep:     noRecord,
 			applied:     make(map[string]appliedRecord),
@@ -289,7 +291,7 @@ func (fi *fileInstance) loadCheckpoint() error {
 // step's dedup key is still recognized. A torn trailing ledger line is ignored;
 // ledger order is monotonic so only the last line can be partial.
 func (fi *fileInstance) loadApplied() error {
-	return scanLines(filepath.Join(fi.dir, appliedFile), "applied ledger", func(line []byte) {
+	return scanLines(filepath.Join(fi.dir, appliedFile), "applied ledger", fi.maxLine, func(line []byte) {
 		var entry appliedEntry
 		if jerr := json.Unmarshal(line, &entry); jerr != nil {
 			return
@@ -305,7 +307,7 @@ func (fi *fileInstance) loadApplied() error {
 // torn trailing line. Records with a Step at or below the checkpoint are ignored
 // (compaction may have lagged), so the tail holds only post-checkpoint steps.
 func (fi *fileInstance) loadJournal() error {
-	return scanLines(filepath.Join(fi.dir, journalFile), "journal", func(line []byte) {
+	return scanLines(filepath.Join(fi.dir, journalFile), "journal", fi.maxLine, func(line []byte) {
 		var rec Record
 		// A torn or partial trailing record fails to parse and is skipped without
 		// corrupting the intact prefix.
@@ -324,7 +326,7 @@ func (fi *fileInstance) loadJournal() error {
 
 // loadDispatched seeds the dispatched-id set from dispatched.log.
 func (fi *fileInstance) loadDispatched() error {
-	return scanLines(filepath.Join(fi.dir, dispatchedFile), "dispatched log", func(line []byte) {
+	return scanLines(filepath.Join(fi.dir, dispatchedFile), "dispatched log", fi.maxLine, func(line []byte) {
 		if len(line) == 0 {
 			return
 		}
@@ -333,10 +335,15 @@ func (fi *fileInstance) loadDispatched() error {
 }
 
 // scanLines opens path and invokes fn for each newline-delimited line, treating a
-// missing file as empty. label names the file in any error. The file is closed
-// and its read error is surfaced, so a permissions or IO fault during reopen is
-// not silently swallowed.
-func scanLines(path, label string, fn func(line []byte)) (err error) {
+// missing file as empty. label names the file in any error. maxLine caps the
+// scanner's buffer at the store's line limit, so a line over the limit fails the
+// read loudly instead of coming back. The initial buffer sits inside the cap: a
+// bufio.Scanner's real ceiling is the larger of the cap and the initial buffer's
+// capacity, and it reports ErrTooLong only once a full buffer yields no token, so
+// a 64 KiB start would read every line under 64 KiB through a limit lowered below
+// it. The file is closed and its read error is surfaced, so a permissions or IO
+// fault during reopen is not silently swallowed.
+func scanLines(path, label string, maxLine int, fn func(line []byte)) (err error) {
 	f, oerr := os.Open(path)
 	if oerr != nil {
 		if errors.Is(oerr, os.ErrNotExist) {
@@ -351,7 +358,7 @@ func scanLines(path, label string, fn func(line []byte)) (err error) {
 	}()
 
 	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), maxLineBytes)
+	sc.Buffer(make([]byte, 0, min(64*1024, maxLine)), maxLine)
 	for sc.Scan() {
 		fn(sc.Bytes())
 	}
@@ -360,10 +367,6 @@ func scanLines(path, label string, fn func(line []byte)) (err error) {
 	}
 	return nil
 }
-
-// maxLineBytes bounds a single journal/ledger line so a corrupt length can't exhaust
-// memory. Append keeps every line under it, dropping a Record's Snapshot or refusing it.
-const maxLineBytes = 16 * 1024 * 1024
 
 // appliedEntry is one line of the idempotency ledger.
 type appliedEntry struct {
@@ -403,7 +406,7 @@ func (s *FileStore) Append(_ context.Context, id InstanceID, rec Record, opts ..
 			ErrStepOutOfOrder, rec.Step, inst.maxStep, id)
 	}
 
-	if len(line) >= maxLineBytes && len(rec.Snapshot) > 0 {
+	if len(line) >= s.cfg.maxLineBytes && len(rec.Snapshot) > 0 {
 		// Recovery reads the checkpoint, never a tail Record's Snapshot, so an oversized
 		// Record drops it rather than leaving a line Load can't read. The in-memory tail
 		// drops it too, because compaction rewrites the journal from there.
@@ -412,8 +415,21 @@ func (s *FileStore) Append(_ context.Context, id InstanceID, rec Record, opts ..
 			return 0, fmt.Errorf("durable: marshaling record step %d for %q: %w", rec.Step, id, err)
 		}
 	}
-	if len(line) >= maxLineBytes {
+	if len(line) >= s.cfg.maxLineBytes {
 		return 0, fmt.Errorf("%w: step %d for %q is %d bytes", ErrRecordTooLarge, rec.Step, id, len(line))
+	}
+	// The applied-ledger line is written alongside the journal line, so it is held
+	// to the same limit and checked before anything is written: an idempotency key
+	// long enough to reach the limit would otherwise be written durably and then
+	// refused by this store's own reader on every reopen.
+	seq := inst.seq + 1
+	appliedLine, err := json.Marshal(appliedEntry{Key: key, Seq: seq, Digest: digest})
+	if err != nil {
+		return 0, fmt.Errorf("durable: marshaling applied ledger for %q: %w", id, err)
+	}
+	if len(appliedLine) >= s.cfg.maxLineBytes {
+		return 0, fmt.Errorf("%w: applied ledger line for step %d for %q is %d bytes",
+			ErrRecordTooLarge, rec.Step, id, len(appliedLine))
 	}
 	if err = inst.ensureDir(); err != nil {
 		return 0, err
@@ -423,11 +439,6 @@ func (s *FileStore) Append(_ context.Context, id InstanceID, rec Record, opts ..
 		return 0, fmt.Errorf("durable: appending journal for %q: %w", id, err)
 	}
 
-	seq := inst.seq + 1
-	appliedLine, err := json.Marshal(appliedEntry{Key: key, Seq: seq, Digest: digest})
-	if err != nil {
-		return 0, fmt.Errorf("durable: marshaling applied ledger for %q: %w", id, err)
-	}
 	if err = appendLine(filepath.Join(inst.dir, appliedFile), appliedLine); err != nil {
 		return 0, fmt.Errorf("durable: appending applied ledger for %q: %w", id, err)
 	}
@@ -538,7 +549,9 @@ func (s *FileStore) Checkpoint(_ context.Context, id InstanceID, snapshot []byte
 
 // MarkDispatched records that the effects named by effectIDs have been applied
 // for the instance, appending each new id durably. It is idempotent and
-// satisfies the DispatchStore seam.
+// satisfies the DispatchStore seam. The store's line limit (WithMaxLineBytes)
+// bounds what a reopen reads from the dispatched log, not what this appends: an
+// id is written whatever its length.
 func (s *FileStore) MarkDispatched(_ context.Context, id InstanceID, effectIDs ...string) error {
 	if len(effectIDs) == 0 {
 		return nil
