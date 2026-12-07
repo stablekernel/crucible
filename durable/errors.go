@@ -58,7 +58,12 @@ var (
 	// exceeds the store's line limit, which a later Load could not read back, even
 	// without its Snapshot, or for one whose idempotency-ledger line exceeds it.
 	// Nothing is written, but a Handle's kernel has already applied the step, so
-	// the Handle fails with ErrHandleFailed.
+	// the Handle fails with ErrHandleFailed. Handle.Fire reports
+	// it earlier, before the kernel runs, for a Store that says what it holds
+	// (RecordLimiter) and a driving event plus payload that already can't fit,
+	// counted as the Record stores them: nothing
+	// applied, and the Handle stays usable. That earlier refusal doesn't match
+	// ErrHandleFailed, so a caller can tell it from the Append report, which does.
 	ErrRecordTooLarge = errors.New(errorPrefix + errorRecordTooLarge)
 
 	// ErrHandleFailed is reported by a Handle's Fire, Tick, RunService, DeliverToActor

@@ -70,6 +70,11 @@ type Runner[S comparable, E comparable, C any] struct {
 	// asks — Start and Recover included — spells through it, and two Runners share
 	// no entry. It is unexported state, built by NewRunner.
 	names *typeNames
+	// recordLimit is the largest Record, in bytes as the Store holds it, that the
+	// Store's Append accepts, as a RecordLimiter reports it — zero when the Store
+	// reports none. It is resolved once, at NewRunner, so the pre-kernel check Fire
+	// makes costs no interface assertion per step (see refuseUnrecordable).
+	recordLimit int
 }
 
 // NewRunner binds a machine and a Store into a durable Runner. Behavior is tuned
@@ -77,14 +82,46 @@ type Runner[S comparable, E comparable, C any] struct {
 // event codec (WithEventCodec) — each additive and defaulting to a working
 // baseline (no periodic checkpoint, JSON event encoding). Each Runner owns its own
 // cache of result types' full spellings (see typeNames), so no two Runners share
-// state.
+// state. A Store that says what it holds (RecordLimiter, as FileStore does) sets
+// two defaults: the WithMaxEventDataBytes cap resolves inside what the Store holds
+// when no option sets it, and every Fire checks its event and payload against the
+// limit before the kernel runs (see Handle.Fire).
 func NewRunner[S comparable, E comparable, C any](m *state.Machine[S, E, C], st Store, opts ...Option[S, E, C]) *Runner[S, E, C] {
-	return &Runner[S, E, C]{
-		machine: m,
-		store:   st,
-		cfg:     resolveRunner(opts...),
-		names:   newTypeNames(),
+	cfg := resolveRunner(opts...)
+	limit := storeRecordLimit(st)
+	if cfg.maxEventData <= 0 {
+		// The default cap keeps a payload, at the size a Record stores it, inside
+		// half of what the Store holds — 8 MiB under FileStore's 16 MiB default
+		// line — so the halving leaves headroom, not a guarantee: the event must
+		// still fit what the Store holds beside it, which every Fire checks, and
+		// the Entries and Effects a step adds are checked only at Append. A Store
+		// that reports no limit keeps the plain default. An option-set cap is never
+		// clamped: each Fire's event and payload are checked against the limit
+		// instead, precisely, before the kernel runs.
+		cfg.maxEventData = defaultMaxEventDataBytes
+		if half := limit / 2; half > 0 && half < cfg.maxEventData {
+			cfg.maxEventData = half
+		}
 	}
+	return &Runner[S, E, C]{
+		machine:     m,
+		store:       st,
+		cfg:         cfg,
+		names:       newTypeNames(),
+		recordLimit: limit,
+	}
+}
+
+// storeRecordLimit returns the largest Record the Store's Append accepts, in bytes
+// as the Store holds it, or zero when the Store reports none: a Store that isn't a
+// RecordLimiter, or one whose MaxRecordBytes is non-positive.
+func storeRecordLimit(st Store) int {
+	if rl, ok := st.(RecordLimiter); ok {
+		if n := rl.MaxRecordBytes(); n > 0 {
+			return n
+		}
+	}
+	return 0
 }
 
 // Handle is a live durable instance: the recovered or freshly started kernel
@@ -1262,7 +1299,14 @@ func (r *Runner[S, E, C]) Fire(ctx context.Context, id InstanceID, event E, opts
 // an error into a map, and Recover fails on an error-typed field. A payload that can't
 // take this form, an error whose Error panics (such as a typed nil), or one over
 // WithMaxEventDataBytes, also refuses the Fire with ErrEventDataEncoding before the
-// kernel runs. The payload is read on the calling goroutine with no lock of its own, so
+// kernel runs. A Fire whose driving event and payload can't fit what the Store holds —
+// a Store that implements RecordLimiter, as FileStore does; both counted as the
+// Record stores them, the event and a data payload base64-encoded — refuses with
+// ErrRecordTooLarge before the kernel runs: nothing applied and the Handle stays
+// usable, unlike the same sentinel at Append, which fails the Handle after the kernel
+// moved. The Entries and Effects a step adds past the event and payload exist only
+// after the kernel runs, so the Store checks those at Append alone. The payload is
+// read on the calling goroutine with no lock of its own, so
 // don't mutate it concurrently with Fire.
 func (h *Handle[S, E, C]) Fire(ctx context.Context, event E, opts ...state.FireOption) (state.FireResult[S], error) {
 	if err := h.acquire(ctx); err != nil {
@@ -1298,6 +1342,12 @@ func (h *Handle[S, E, C]) fireStep(ctx context.Context, event E, opts []state.Fi
 	payload, opts, err := encodeEventData(event, opts, h.runner.cfg.maxEventData, h.runner.cfg.eventDataDecoder)
 	if err != nil {
 		return state.FireResult[S]{}, nil, nil, fmt.Errorf("durable: recording event data for %q: %w", h.id, err)
+	}
+	// Refuse what the Store can't hold before the kernel runs, so nothing applies
+	// and the Handle stays usable, rather than failing it at Append after the
+	// kernel moved.
+	if err = h.refuseUnrecordable(event, payload); err != nil {
+		return state.FireResult[S]{}, nil, nil, err
 	}
 	res := h.inst.Fire(ctx, event, opts...)
 	if res.Err != nil {
@@ -2220,6 +2270,10 @@ func (r *Runner[S, E, C]) recover(ctx context.Context, id InstanceID) (*Handle[S
 type eventPayload struct {
 	data   []byte  // the JSON form, nil for none or for an error payload
 	errMsg *string // an error payload's message
+	// stored is the size a Store holds the payload at, in bytes: its JSON form
+	// base64-encoded in quotes, or an error message's JSON form. encodeEventData
+	// computes it with the payload's cap, and the store-limit check counts it.
+	stored int
 }
 
 // encodeEventData returns the recorded form of the WithEventData payload in opts and
@@ -2252,18 +2306,19 @@ func encodeEventData[E comparable](event E, opts []state.FireOption, maxBytes in
 		return payload, nil, fmt.Errorf("%w: %w", ErrEventDataEncoding, err)
 	}
 	// The size a Store holds the payload at: Record.EventData carries its JSON as
-	// base64 text in quotes, about 4/3 the JSON; an error's message is held as the
-	// JSON b already is. Counting that keeps the cap on what a store must hold,
-	// so a payload that passes is one a store sized for the cap can write, rather
-	// than one a raised cap lets by only for Append to refuse once the kernel has
-	// moved.
+	// base64 text in quotes, about 4/3 the JSON (storedBytesSize); an error's
+	// message is held as the JSON b already is. Counting that keeps the cap on
+	// what a store must hold, so a payload that passes is one a store sized for
+	// the cap can write, rather than one a raised cap lets by only for Append to
+	// refuse once the kernel has moved.
 	size := len(b)
 	if !isErr {
-		size = base64.StdEncoding.EncodedLen(len(b)) + 2
+		size = storedBytesSize(b)
 	}
 	if size > maxBytes {
 		return payload, nil, eventDataTooLarge(size, maxBytes)
 	}
+	payload.stored = size
 	if isErr {
 		payload.errMsg = &msg
 	} else {
@@ -2328,6 +2383,65 @@ func marshalPayload(v any) (b []byte, err error) {
 // holds it at.
 func eventDataTooLarge(size, maxBytes int) error {
 	return fmt.Errorf("%w: payload stores as %d bytes, over the %d byte limit", ErrEventDataEncoding, size, maxBytes)
+}
+
+// recordEnvelopeBytes reserves room for the JSON envelope a Record wraps its Event
+// and EventData in — the keys, the step, the brackets — so a Fire whose event and
+// payload sit just under what the Store holds still journals. It covers the
+// envelope alone: the Entries and Effects a step adds exist only after the kernel
+// runs, no pre-kernel check can size them, and a Store still refuses those at
+// Append, after the kernel moved.
+const recordEnvelopeBytes = 256
+
+// refuseUnrecordable refuses a Fire whose driving event and payload — the parts of
+// the Record known before the kernel runs — can't fit what the Store holds, as a
+// RecordLimiter reports: ErrRecordTooLarge, with nothing applied and the Handle
+// usable, where the Store's own refusal at Append comes after the kernel moved and
+// fails the Handle. The event is marshaled here, before the kernel runs its own
+// marshal, because its size — at the base64 the Record holds it (storedEventSize)
+// — is part of what the check measures. It costs nothing on a Store that reports
+// no limit, and one extra marshal of the event on one that does.
+func (h *Handle[S, E, C]) refuseUnrecordable(event E, payload eventPayload) error {
+	limit := h.runner.recordLimit
+	if limit <= 0 {
+		return nil
+	}
+	size := payload.stored + recordEnvelopeBytes + storedEventSize(event)
+	if size < limit {
+		return nil
+	}
+	return fmt.Errorf("%w: %q's event and payload store as about %d bytes with the record envelope, over the %d byte limit the Store reports",
+		ErrRecordTooLarge, h.id, size, limit)
+}
+
+// storedBytesSize returns the size a Record holds a []byte field at: its bytes
+// base64-encoded, in the quotes encoding/json wraps that form in — about 4/3
+// the bytes. Both fields the pre-kernel check sizes, the event and the payload,
+// count through this one helper, so their measures can't drift apart again; a
+// field the kernel omits (see storedEventSize) is the caller's to hold at zero.
+func storedBytesSize(b []byte) int {
+	return base64.StdEncoding.EncodedLen(len(b)) + 2
+}
+
+// storedEventSize returns the size a Record holds the driving event at: its JSON
+// form, which Trace.EventPayload records verbatim — the same bytes json.Marshal
+// gives here, computed before the kernel runs its own marshal — held the way
+// Record.Event's []byte stores it, base64-encoded in quotes (storedBytesSize).
+// An event with no JSON form records none (the kernel's marshalEventPayload
+// omits it), so its size is zero. A custom MarshalJSON that panics records none
+// here too; the kernel's own marshal then surfaces the panic where it always
+// has.
+func storedEventSize[E comparable](event E) (size int) {
+	defer func() {
+		if recover() != nil {
+			size = 0
+		}
+	}()
+	b, err := json.Marshal(event)
+	if err != nil {
+		return 0
+	}
+	return storedBytesSize(b)
 }
 
 // decode returns the payload as a Fire sees it, live and when a replay re-Fires the
