@@ -9,6 +9,35 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Added
 
+- **`WithMaxResultBytes`, and a settle-outcome cap that refuses before the parent
+  moves.** Service results and actor done-data were journaled with no size cap, so a
+  large settle passed through, the kernel moved, and `FileStore.Append` then refused
+  the Record with `ErrRecordTooLarge` — the live instance out of step with the store
+  (#290). The new option caps a settled outcome at its stored size, as the journal
+  holds the settle's whole entry — the entry's marshaled payload, the outcome's
+  JSON wrapped with its Go type and, for an actor, the event the settle routes
+  through, plus the entry's fixed shape — and refuses an oversized one by settling
+  it as the failure it can't escape
+  being: the service's or actor's declared `onError` routes an error wrapping the new
+  `ErrResultTooLarge` — escalating, as an unhandled actor failure does, when none is
+  declared — before the outcome drives the parent, so the kernel moves only through
+  the failure route, the Handle stays healthy, and the journal records the refusal's
+  message, which a replay re-settles, so the service or actor never runs again. The
+  cap rides the settle transform both drivers already apply (`WithResultTransform`,
+  `WithSettleTransform`), so it covers every settle path — `RunService`,
+  `DeliverToActor`, and the settles a `Fire`, `Tick`, `RunService`, `Start` or
+  `Recover` drove — with no new seams. It defaults to the largest Record the Store
+  accepts less the Record's envelope (a `RecordLimiter`'s `MaxRecordBytes`;
+  FileStore's line limit less 256 bytes), or no cap when the Store reports none,
+  and none when the limit can't hold a whole settle entry, so an outcome that fits
+  what the Store holds settles exactly as before. The refusal is strictly over the
+  cap — an outcome at it settles — and costs one extra marshal of the entry
+  payload per live settle under a cap. The correlation id's own bytes, and any ids
+  the actor sets add, stay content only `Append` checks, so an id long enough to
+  use up the slack the reserves leave can still fail there. The refusal takes
+  precedence over parking, because an oversized result can't be recorded even
+  parked; a replayed outcome is never capped, so lowering the cap never fails a
+  `Recover`; and a failure's message is recorded as-is, however long.
 - **`RecordLimiter`, and a pre-kernel check against what the Store holds.**
   `WithMaxEventDataBytes` capped the payload alone, so a Record could still exceed
   a store's limit through its Event, and the refusal landed at `Append`, after the

@@ -312,5 +312,7 @@ func newReplayServiceRunner[S comparable, E comparable, C any](
 	if cfg.serviceReg == nil {
 		return nil
 	}
-	return state.NewServiceRunner(inst, cfg.serviceReg).WithResultTransform(replayableOutcome(cfg.eventDataDecoder, cfg.resultAliases, names, nil, "service result", "service error"))
+	// No cap: StateAt settles only recorded outcomes, which the transform never
+	// refuses (see replayableOutcome), so there is no live result to size.
+	return state.NewServiceRunner(inst, cfg.serviceReg).WithResultTransform(replayableOutcome(cfg.eventDataDecoder, cfg.resultAliases, 0, names, nil, serviceSettleEntry[E], "service result", "service error"))
 }
