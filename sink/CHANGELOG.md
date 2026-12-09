@@ -32,4 +32,18 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `sink.batch_size` and `sink.flush_latency_ms` histograms.
 - `sinktest.OutletConformance` harness for validating any `Outlet`.
 
+### Fixed
+
+- A `Reservoir` interval flush that fails no longer loses its batch without a
+  trace (#217). The failure is logged at ERROR, with the failed count, the
+  batch size and the error, through the new `WithReservoirLogger` option
+  (default: a discarding logger, like the Manifold's `WithLogger`). Every
+  record a flush fails to deliver, on the interval, `Flush`, size-triggered
+  `Sink` and `Shutdown` paths, is counted on the new `sink.flush_failed`
+  counter: each refused payload, or the whole batch when a `BatchOutlet`'s
+  `SinkBatch` fails (an upper bound for an outlet that delivers part of a
+  batch). A payload skipped with `ErrUnregistered` is a skip, as in the
+  Manifold, so it is neither counted nor logged. A failed `Sink`, `Flush` or
+  `Shutdown` still returns its error, unchanged, and is not also logged.
+
 [Unreleased]: https://github.com/stablekernel/crucible/tree/main/sink

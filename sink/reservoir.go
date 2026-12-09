@@ -5,6 +5,7 @@ package sink
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -20,6 +21,7 @@ type reservoirConfig struct {
 	interval time.Duration
 	now      func() time.Time
 	meter    telemetry.Meter
+	logger   *slog.Logger
 	maxBuf   int // 0 = unbounded
 }
 
@@ -29,6 +31,7 @@ func defaultReservoirConfig() reservoirConfig {
 		interval: 5 * time.Second,
 		now:      time.Now,
 		meter:    telemetry.NopMeter(),
+		logger:   slog.New(slog.DiscardHandler),
 	}
 }
 
@@ -54,12 +57,26 @@ func WithReservoirClock(now func() time.Time) ReservoirOption {
 }
 
 // WithReservoirMeter sets the meter the Reservoir records batch-size, flush
-// latency, and drop counts on. The default is telemetry.NopMeter(). A nil meter
+// latency, flush-failure, and drop counts on. The default is telemetry.NopMeter(). A nil meter
 // is ignored.
 func WithReservoirMeter(m telemetry.Meter) ReservoirOption {
 	return func(c *reservoirConfig) {
 		if m != nil {
 			c.meter = m
+		}
+	}
+}
+
+// WithReservoirLogger sets the structured logger the Reservoir writes a failed
+// interval flush to, at ERROR. An interval flush runs on the background loop,
+// so its error has no caller to return to; a failed Sink, Flush or Shutdown
+// returns its error to the caller instead and is not logged. Every failure is
+// counted on sink.flush_failed either way. The default discards all records,
+// like the Manifold's WithLogger. A nil logger is ignored.
+func WithReservoirLogger(l *slog.Logger) ReservoirOption {
+	return func(c *reservoirConfig) {
+		if l != nil {
+			c.logger = l
 		}
 	}
 }
@@ -77,10 +94,12 @@ type reservoir struct {
 	interval time.Duration
 	now      func() time.Time
 	maxBuf   int
+	logger   *slog.Logger
 
 	batchSize    telemetry.Histogram
 	flushLatency telemetry.Histogram
 	dropped      telemetry.Counter
+	flushFailed  telemetry.Counter
 
 	mu     sync.Mutex
 	buf    []any
@@ -95,7 +114,7 @@ type reservoir struct {
 // reaching the batch size or on the interval tick. The returned Outlet is also a
 // Flusher and a Shutdowner; call Shutdown (or attach it to a Manifold) to stop
 // the background loop and drain. Defaults: size 100, interval 5s, now = time.Now,
-// meter = telemetry.NopMeter(), unbounded buffer. When inner is a BatchOutlet,
+// meter = telemetry.NopMeter(), a discarding logger, unbounded buffer. When inner is a BatchOutlet,
 // flushes use SinkBatch; otherwise each buffered payload is sunk in turn.
 func Reservoir(inner Outlet, opts ...ReservoirOption) Outlet {
 	cfg := defaultReservoirConfig()
@@ -108,9 +127,11 @@ func Reservoir(inner Outlet, opts ...ReservoirOption) Outlet {
 		interval:     cfg.interval,
 		now:          cfg.now,
 		maxBuf:       cfg.maxBuf,
+		logger:       cfg.logger,
 		batchSize:    cfg.meter.Histogram("sink.batch_size", telemetry.WithUnit("{record}")),
 		flushLatency: cfg.meter.Histogram("sink.flush_latency_ms", telemetry.WithUnit("ms")),
 		dropped:      cfg.meter.Counter("sink.dropped", telemetry.WithUnit("{record}")),
+		flushFailed:  cfg.meter.Counter("sink.flush_failed", telemetry.WithUnit("{record}")),
 	}
 	if r.interval > 0 {
 		loopCtx, cancel := context.WithCancel(context.Background())
@@ -130,7 +151,8 @@ func (r *reservoir) Sink(ctx context.Context, payload any) error {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
-		return r.dispatch(ctx, []any{payload})
+		_, err := r.dispatch(ctx, []any{payload})
+		return err
 	}
 	if r.maxBuf > 0 && len(r.buf) >= r.maxBuf {
 		r.mu.Unlock()
@@ -145,7 +167,8 @@ func (r *reservoir) Sink(ctx context.Context, payload any) error {
 	if batch == nil {
 		return nil
 	}
-	return r.dispatch(ctx, batch)
+	_, err := r.dispatch(ctx, batch)
+	return err
 }
 
 // Flush releases all buffered payloads to inner synchronously.
@@ -156,7 +179,8 @@ func (r *reservoir) Flush(ctx context.Context) error {
 	if batch == nil {
 		return nil
 	}
-	return r.dispatch(ctx, batch)
+	_, err := r.dispatch(ctx, batch)
+	return err
 }
 
 // Shutdown stops the background loop, waits for it to exit, and flushes any
@@ -185,26 +209,55 @@ func (r *reservoir) takeLocked(release bool) []any {
 	return batch
 }
 
+// flushFailure is what dispatch reports about the records it failed to deliver:
+// how many, and the error for those alone. tick logs it.
+type flushFailure struct {
+	failed int
+	err    error
+}
+
 // dispatch sends a batch to inner, via SinkBatch when supported, recording the
-// batch size and flush latency on the injected clock.
-func (r *reservoir) dispatch(ctx context.Context, batch []any) error {
+// batch size and flush latency on the injected clock. It returns the error for
+// the caller unchanged, and the failure details tick logs.
+//
+// Failed records are counted on sink.flush_failed. A failed SinkBatch counts
+// the whole batch: a BatchOutlet reports no per-record outcome, so for an
+// outlet that delivers part of a batch the count is an upper bound. On the
+// per-payload path each refused payload counts, except one inner skipped with
+// ErrUnregistered, which the Manifold also treats as a skip rather than a
+// failure.
+func (r *reservoir) dispatch(ctx context.Context, batch []any) (flushFailure, error) {
 	start := r.now()
 	r.batchSize.Record(ctx, float64(len(batch)))
 
-	var err error
+	var (
+		err error
+		f   flushFailure
+	)
 	if b, ok := r.inner.(BatchOutlet); ok {
-		err = b.SinkBatch(ctx, batch)
+		if err = b.SinkBatch(ctx, batch); err != nil {
+			f = flushFailure{failed: len(batch), err: err}
+		}
 	} else {
-		var errs []error
+		var errs, fails []error
 		for _, p := range batch {
-			if e := r.inner.Sink(ctx, p); e != nil {
-				errs = append(errs, e)
+			e := r.inner.Sink(ctx, p)
+			if e == nil {
+				continue
+			}
+			errs = append(errs, e)
+			if !errors.Is(e, ErrUnregistered) {
+				fails = append(fails, e)
 			}
 		}
 		err = errors.Join(errs...)
+		f = flushFailure{failed: len(fails), err: errors.Join(fails...)}
 	}
 	r.flushLatency.Record(ctx, float64(r.now().Sub(start).Milliseconds()))
-	return err
+	if f.failed > 0 {
+		r.flushFailed.Add(ctx, int64(f.failed))
+	}
+	return f, err
 }
 
 // loop drives interval-triggered flushes until ctx is canceled.
@@ -224,13 +277,21 @@ func (r *reservoir) loop(ctx context.Context) {
 
 // tick performs one interval-driven flush. It is the seam the background loop
 // calls on each tick and the deterministic, sleep-free entry point tests use to
-// drive an interval flush.
+// drive an interval flush. The batch has already left the buffer and there is
+// no caller to return an error to, so a failure is logged; dispatch has
+// counted it.
 func (r *reservoir) tick(ctx context.Context) {
 	r.mu.Lock()
 	batch := r.takeLocked(true)
 	r.mu.Unlock()
-	if batch != nil {
-		_ = r.dispatch(ctx, batch)
+	if batch == nil {
+		return
+	}
+	if f, _ := r.dispatch(ctx, batch); f.failed > 0 {
+		r.logger.ErrorContext(ctx, "sink: reservoir interval flush failed",
+			slog.Int("failed", f.failed),
+			slog.Int("batch_size", len(batch)),
+			slog.Any("error", f.err))
 	}
 }
 
