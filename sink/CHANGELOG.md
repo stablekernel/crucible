@@ -45,5 +45,15 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   batch). A payload skipped with `ErrUnregistered` is a skip, as in the
   Manifold, so it is neither counted nor logged. A failed `Sink`, `Flush` or
   `Shutdown` still returns its error, unchanged, and is not also logged.
+- `Reservoir.Shutdown` no longer loses a batch an interval flush is still
+  delivering (#297). Shutdown canceled the loop's context under the flush, so
+  a context-aware outlet aborted a batch that had already left the buffer, and
+  Shutdown returned nil. Now an in-flight flush runs to completion, the loop
+  drains anything still buffered as it exits, and Shutdown waits for both.
+  From its first call, Shutdown also passes later payloads straight through.
+  If Shutdown's ctx ends first, it aborts the flush and returns ctx's error;
+  the aborted records are counted on `sink.flush_failed` and logged. A ctx
+  with no deadline, such as `Manifold.Close`'s, waits as long as the outlet
+  takes.
 
 [Unreleased]: https://github.com/stablekernel/crucible/tree/main/sink

@@ -73,7 +73,7 @@ func TestReservoirTickFailureIsLoggedAndCounted(t *testing.T) {
 			t.Fatalf("Sink(%q) error = %v, want buffered", p, err)
 		}
 	}
-	r.tick(ctx)
+	r.tick()
 
 	if len(out.batches) != 1 || len(out.batches[0]) != 3 {
 		t.Fatalf("inner received %v, want one batch of 3", out.batches)
@@ -125,7 +125,7 @@ func TestReservoirFlushFailedCountsEveryPath(t *testing.T) {
 			drive: func(r *reservoir) error {
 				_ = r.Sink(ctx, "a")
 				_ = r.Sink(ctx, "b")
-				r.tick(ctx)
+				r.tick()
 				return nil // tick has no caller; the log carries the error
 			},
 			want:   2,
@@ -234,7 +234,7 @@ func TestReservoirUnregisteredIsASkipNotAFailure(t *testing.T) {
 	ctx := context.Background()
 	_ = r.Sink(ctx, "a")
 	_ = r.Sink(ctx, "b")
-	r.tick(ctx) // both skipped
+	r.tick() // both skipped
 	if got := meter.counterValue("sink.flush_failed"); got != 0 {
 		t.Errorf("after skips only: sink.flush_failed = %d, want 0", got)
 	}
@@ -244,7 +244,7 @@ func TestReservoirUnregisteredIsASkipNotAFailure(t *testing.T) {
 
 	_ = r.Sink(ctx, "c")
 	_ = r.Sink(ctx, "d")
-	r.tick(ctx) // "c" fails, "d" is delivered
+	r.tick() // "c" fails, "d" is delivered
 	if got := meter.counterValue("sink.flush_failed"); got != 1 {
 		t.Errorf("sink.flush_failed = %d, want 1", got)
 	}
@@ -278,7 +278,7 @@ func TestReservoirSuccessfulFlushRecordsNoFailure(t *testing.T) {
 	_ = r.Sink(ctx, "a")
 	_ = r.Sink(ctx, "b") // size-triggered
 	_ = r.Sink(ctx, "c")
-	r.tick(ctx)
+	r.tick()
 	_ = r.Sink(ctx, "d")
 	if err := r.Flush(ctx); err != nil {
 		t.Fatalf("Flush() error = %v", err)
@@ -304,5 +304,5 @@ func TestWithReservoirLoggerIgnoresNil(t *testing.T) {
 		WithBatchSize(0), WithBatchInterval(0), WithReservoirLogger(nil),
 	).(*reservoir)
 	_ = r.Sink(context.Background(), "a")
-	r.tick(context.Background()) // must not panic
+	r.tick() // must not panic
 }
