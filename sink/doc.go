@@ -31,6 +31,11 @@
 // state through a [CollectFunc] and sinks the results. Both take their clock as
 // an option so tests are deterministic and sleep-free.
 //
+// A Reservoir counts every record a flush fails to deliver on the
+// sink.flush_failed counter. A failed Sink, Flush or Shutdown also returns its
+// error to the caller; a failed interval flush has no caller, so it is logged
+// at ERROR through [WithReservoirLogger] instead of being lost.
+//
 // # Observability
 //
 // The Manifold's seams are first-class and have no-op defaults: a discarding
@@ -39,7 +44,7 @@
 // starts a "sink.Sink" span (whose context is propagated to every Outlet, so a
 // downstream span nests beneath it) and records the sink.sunk, sink.failed,
 // sink.skipped, and sink.dropped counters plus the sink.batch_size and
-// sink.flush_latency_ms histograms.
+// sink.flush_latency_ms histograms; a Reservoir adds sink.flush_failed.
 //
 // # Stability
 //
