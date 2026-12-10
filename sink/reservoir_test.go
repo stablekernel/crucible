@@ -81,7 +81,7 @@ func TestReservoirTickFlushesBuffer(t *testing.T) {
 	bucket := NewBucket()
 	r := Reservoir(bucket, WithBatchSize(100), WithBatchInterval(0)).(*reservoir)
 	_ = r.Sink(context.Background(), 1)
-	r.tick(context.Background()) // deterministic interval-flush, no sleep
+	r.tick() // deterministic interval-flush, no sleep
 	if got := len(bucket.All()); got != 1 {
 		t.Fatalf("after tick inner has %d, want 1", got)
 	}

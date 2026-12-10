@@ -105,9 +105,15 @@ type reservoir struct {
 	buf    []any
 	closed bool // set by Shutdown; Sink passes through afterward
 
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
-	once   sync.Once // guards Shutdown
+	cancel   context.CancelFunc // stops the loop: no new tick starts
+	loopDone chan struct{}      // closed when the loop has exited; closed at once without one
+	once     sync.Once          // guards stopping the loop in Shutdown
+
+	// flushCtx is the context interval flushes dispatch on. Shutdown does not
+	// cancel it, so a flush in flight finishes; abort cancels it when a
+	// Shutdown gives up on its own ctx, so a hung outlet can be abandoned.
+	flushCtx context.Context
+	abort    context.CancelFunc
 }
 
 // Reservoir wraps inner so payloads are buffered and flushed in batches, by
@@ -132,12 +138,15 @@ func Reservoir(inner Outlet, opts ...ReservoirOption) Outlet {
 		flushLatency: cfg.meter.Histogram("sink.flush_latency_ms", telemetry.WithUnit("ms")),
 		dropped:      cfg.meter.Counter("sink.dropped", telemetry.WithUnit("{record}")),
 		flushFailed:  cfg.meter.Counter("sink.flush_failed", telemetry.WithUnit("{record}")),
+		loopDone:     make(chan struct{}),
 	}
+	r.flushCtx, r.abort = context.WithCancel(context.Background())
 	if r.interval > 0 {
 		loopCtx, cancel := context.WithCancel(context.Background())
 		r.cancel = cancel
-		r.wg.Add(1)
 		go r.loop(loopCtx)
+	} else {
+		close(r.loopDone)
 	}
 	return r
 }
@@ -184,17 +193,37 @@ func (r *reservoir) Flush(ctx context.Context) error {
 }
 
 // Shutdown stops the background loop, waits for it to exit, and flushes any
-// remaining buffered payloads. It is idempotent.
+// remaining buffered payloads. From the first call, Sink passes each payload
+// straight through to inner instead of buffering it.
+//
+// An interval flush already in flight is not canceled: it runs to completion,
+// so the batch it took from the buffer is delivered rather than lost, and the
+// loop then drains anything still buffered before it exits. Shutdown waits
+// for both. If ctx ends first, Shutdown aborts them and returns ctx's error;
+// the records they were delivering fail, are counted on sink.flush_failed, and
+// are logged. A ctx with no deadline, such as Manifold.Close's, waits as long
+// as the outlet takes.
+//
+// Calling Shutdown again is safe; once the loop has exited it only flushes.
 func (r *reservoir) Shutdown(ctx context.Context) error {
 	r.once.Do(func() {
-		if r.cancel != nil {
-			r.cancel()
-		}
-		r.wg.Wait()
 		r.mu.Lock()
 		r.closed = true
 		r.mu.Unlock()
+		if r.cancel != nil {
+			r.cancel()
+		}
 	})
+	select {
+	case <-r.loopDone:
+	default:
+		select {
+		case <-r.loopDone:
+		case <-ctx.Done():
+			r.abort()
+			return ctx.Err()
+		}
+	}
 	return r.Flush(ctx)
 }
 
@@ -262,15 +291,18 @@ func (r *reservoir) dispatch(ctx context.Context, batch []any) (flushFailure, er
 
 // loop drives interval-triggered flushes until ctx is canceled.
 func (r *reservoir) loop(ctx context.Context) {
-	defer r.wg.Done()
+	defer close(r.loopDone)
 	ticker := time.NewTicker(r.interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
+			// Shutdown has set closed, so nothing new is buffered: drain
+			// what is left before signaling that the loop has exited.
+			r.tick()
 			return
 		case <-ticker.C:
-			r.tick(ctx)
+			r.tick()
 		}
 	}
 }
@@ -280,7 +312,12 @@ func (r *reservoir) loop(ctx context.Context) {
 // drive an interval flush. The batch has already left the buffer and there is
 // no caller to return an error to, so a failure is logged; dispatch has
 // counted it.
-func (r *reservoir) tick(ctx context.Context) {
+//
+// It dispatches on flushCtx, not the loop's context: Shutdown cancels the
+// loop's context, and canceling a dispatch in flight would make the outlet
+// abort a batch that is no longer in the buffer for Shutdown to drain (#297).
+func (r *reservoir) tick() {
+	ctx := r.flushCtx
 	r.mu.Lock()
 	batch := r.takeLocked(true)
 	r.mu.Unlock()
