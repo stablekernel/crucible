@@ -2,7 +2,9 @@ package state
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"math"
 	"runtime"
 	"sort"
 	"sync"
@@ -299,7 +301,9 @@ func (s *ActorSystem[S, E, C]) RegisterContext(src string, behavior ContextActor
 // effects of every Fire (and once with the parent's StartEffects for the initial
 // state). A SpawnActor that declared no OnDone / OnError, or whose declared event is
 // not the parent's event type, still spawns the actor (a fire-and-forget child) but
-// routes no completion event.
+// routes no completion event. A declared scalar event decoded from a JSON effect
+// envelope, such as a float64 for an int-enum event, counts as the parent's event
+// type when it decodes into it (see outcomeEvent).
 //
 // A SpawnActor whose Src does not resolve against the palette is settled
 // immediately as an error: its OnError (when usable) is fired through the parent so
@@ -475,13 +479,13 @@ func (s *ActorSystem[S, E, C]) spawn(ctx context.Context, e SpawnActor) {
 	// settles as a fire-and-forget no-op, a failure with no onError escalates, as a
 	// spawn that declared neither always has.
 	if e.HasDone {
-		if d, ok := e.OnDone.(E); ok {
+		if d, ok := outcomeEvent[E](e.OnDone); ok {
 			ra.onDone = d
 			ra.hasDone = true
 		}
 	}
 	if e.HasError {
-		if er, ok := e.OnError.(E); ok {
+		if er, ok := outcomeEvent[E](e.OnError); ok {
 			ra.onError = er
 			ra.hasError = true
 		}
@@ -505,7 +509,8 @@ func (s *ActorSystem[S, E, C]) spawn(ctx context.Context, e SpawnActor) {
 // routeError fires the parent's onError for a spawn that could not start (an
 // unbound Src or a behavior that returned an error). When the spawn declared a
 // usable onError the failure routes there (unchanged); when it declared none, or
-// one that isn't the parent's event type, the spawn failure escalates to the parent
+// one that isn't the parent's event type (after outcomeEvent's re-decode of a
+// JSON-decoded envelope value), the spawn failure escalates to the parent
 // as a typed ActorEscalation rather than being silently swallowed (the G3 default),
 // so a spawn that cannot start is never lost.
 func (s *ActorSystem[S, E, C]) routeError(ctx context.Context, e SpawnActor, err error) {
@@ -522,7 +527,7 @@ func (s *ActorSystem[S, E, C]) routeError(ctx context.Context, e SpawnActor, err
 		s.escalate(ctx, &runningActor[E]{ref: ActorRef{ID: e.ID, SystemID: e.SystemID, Src: e.Src.Name}}, "", err)
 		return
 	}
-	ev, ok := e.OnError.(E)
+	ev, ok := outcomeEvent[E](e.OnError)
 	if !ok {
 		s.escalate(ctx, &runningActor[E]{ref: ActorRef{ID: e.ID, SystemID: e.SystemID, Src: e.Src.Name}}, "", err)
 		return
@@ -536,6 +541,55 @@ func (s *ActorSystem[S, E, C]) routeError(ctx context.Context, e SpawnActor, err
 	// forwards that event, not nil.
 	s.AbsorbFor(ctx, ev, res.Effects)
 }
+
+// outcomeEvent returns a SpawnActor's declared outcome event as the parent's event
+// type E. An event already of type E is returned as is. An event that came back
+// from a JSON round trip of the effect envelope holds what encoding/json decodes a
+// scalar into: a float64 for a number, a plain string or bool. Such a value is
+// re-encoded and decoded into E, as RestoreActors decodes its snapshot's routing
+// events, so an int-enum or named-string event routes after the round trip as it
+// did before it.
+//
+// The decode is strict. A value E can't hold, such as 1.5 for an int enum, is not
+// usable, and neither is a float64 beyond 2^53 in magnitude, which may already have
+// been rounded on decode and would route as a different event. A composite (a map
+// or slice) is never re-decoded: decoding ignores unknown keys and leaves missing
+// fields at zero, so it could route the zero event an unset outcome leaves, and a
+// host on composite events reloads declared outcomes from the typed IR, as
+// SpawnActor.UnmarshalJSON documents. A value of any other type was never E and
+// stays unusable.
+//
+// The re-decode can't tell a decoded value from an in-process one of the same
+// kind, so a plain string, number or bool outcome that decodes into E counts as E
+// on the live path too, where it used to route nothing. It runs only when the type
+// assertion fails, so an outcome already of type E costs nothing extra.
+func outcomeEvent[E comparable](v any) (E, bool) {
+	if ev, ok := v.(E); ok {
+		return ev, true
+	}
+	var ev E
+	switch x := v.(type) {
+	case float64:
+		if math.Abs(x) > maxExactFloatInt {
+			return ev, false
+		}
+	case json.Number, string, bool:
+	default:
+		return ev, false
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ev, false
+	}
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return ev, false
+	}
+	return ev, true
+}
+
+// maxExactFloatInt is 2^53, the largest magnitude below which a float64 holds
+// every integer exactly.
+const maxExactFloatInt = 1 << 53
 
 // stop removes the actor under id and recursively stops its children. Stopping an
 // unknown id is a no-op (auto-stop-on-exit safety).

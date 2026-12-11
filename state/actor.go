@@ -120,6 +120,13 @@ type SpawnActor struct {
 // composite event's zero form is not recognizable after the type-erased
 // round-trip, so a host on such events reloads declared outcomes from the typed
 // IR (Invocation.UnmarshalJSON) rather than an aged effect payload.
+//
+// The decoded events are what encoding/json puts in an interface — a float64
+// for any number, a plain string or bool, a map for a composite — not the
+// machine's event type. An ActorSystem decodes a scalar one into its event type
+// when it routes it, so an int-enum or named-string outcome routes after the
+// round trip as it did before it; a composite one is not decoded, for the reason
+// above.
 func (e *SpawnActor) UnmarshalJSON(data []byte) error {
 	type alias SpawnActor
 	var a alias

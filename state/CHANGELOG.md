@@ -184,6 +184,20 @@ counts as an additive (minor) versus breaking (major) change. Use the
 
 ### Fixed
 
+- **A spawn's int-enum or named-string outcome routes after a JSON round trip of its
+  effect envelope.** `SpawnActor.OnDone` and `OnError` are type-erased, so decoding a
+  journaled envelope left a number event as a `float64` and a named-string event as a
+  plain `string`, neither the parent's event type. The `ActorSystem` dropped them: a
+  spawn that couldn't start escalated instead of routing its declared onError, and a
+  child's success settled as the fire-and-forget no-op instead of routing its onDone.
+  When the type check fails, the system now decodes a decoded scalar (a number, string
+  or bool) into the parent's event type, as `RestoreActors` does for its snapshot. The
+  decode is strict: a value the event type can't hold, a number beyond 2^53 that may
+  have been rounded, a composite, or a value of any other type still routes nothing.
+  The system can't tell a decoded scalar from an in-process one, so a live spawn whose
+  outcome is a plain string, number or bool that decodes into the event type (for
+  example `WithSpawnOnError("childErr")` on a named-string parent) now routes it
+  rather than escalating. (#281)
 - **`AbsorbRespawn` quiets only the actors it spawns.** Its quiet was one flag for the
   whole system, so a message another goroutine's delivery sent the parent while it ran
   was dropped. The quiet now rides the call chain that spawns each actor, and ends when
