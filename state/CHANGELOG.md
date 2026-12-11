@@ -130,7 +130,7 @@ counts as an additive (minor) versus breaking (major) change. Use the
   can't say which of a compound state's invokes had already settled into one of its
   children, so a host that re-arms from `StartEffects` alone after a `Restore` may run
   one again — the durable runner records which settled and skips them (#249).
-- Requires Go 1.27.4.
+- Requires Go 1.27.5.
 - **One settle owns an actor at a time.** Two concurrent settles on one actor —
   through the exported API, since a host driving the system and the parent from one
   goroutine can't produce them — both ran their `WithSettleTransform` functions

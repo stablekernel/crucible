@@ -9,7 +9,7 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 
 ### Changed
 
-- Requires Go 1.27.4.
+- Requires Go 1.27.5.
 
 ## [1.0.1] — 2026-08-23
 

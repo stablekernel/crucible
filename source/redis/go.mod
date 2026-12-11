@@ -1,6 +1,6 @@
 module github.com/stablekernel/crucible/source/redis
 
-go 1.27.4
+go 1.27.5
 
 replace github.com/stablekernel/crucible/source => ../
 

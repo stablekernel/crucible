@@ -1,6 +1,6 @@
 module github.com/stablekernel/crucible/sink
 
-go 1.27.4
+go 1.27.5
 
 require github.com/stablekernel/crucible/telemetry v0.0.0
 
