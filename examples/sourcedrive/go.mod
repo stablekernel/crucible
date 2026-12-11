@@ -1,6 +1,6 @@
 module github.com/stablekernel/crucible/examples/sourcedrive
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/stablekernel/crucible/source v0.0.0

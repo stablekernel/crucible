@@ -23,17 +23,17 @@ func TestParseGoWorkUses(t *testing.T) {
 	}{
 		{
 			name:   "block form, the repo's shape",
-			gowork: "go 1.27.4\n\nuse (\n\t./state\n\t./examples/dispatch\n)\n",
+			gowork: "go 1.27.5\n\nuse (\n\t./state\n\t./examples/dispatch\n)\n",
 			want:   map[string]bool{"state": true, "examples/dispatch": true},
 		},
 		{
 			name:   "single use on its own line",
-			gowork: "go 1.27.4\nuse ./state\n",
+			gowork: "go 1.27.5\nuse ./state\n",
 			want:   map[string]bool{"state": true},
 		},
 		{
 			name:   "comments are ignored, whole-line and inline",
-			gowork: "go 1.27.4\n\n// each module keeps its own graph\nuse (\n\t./state // the kernel\n)\n",
+			gowork: "go 1.27.5\n\n// each module keeps its own graph\nuse (\n\t./state // the kernel\n)\n",
 			want:   map[string]bool{"state": true},
 		},
 		{
@@ -48,12 +48,12 @@ func TestParseGoWorkUses(t *testing.T) {
 		},
 		{
 			name:   "other directives are ignored",
-			gowork: "go 1.27.4\nuse ./state\nreplace github.com/x/y => ../y\n",
+			gowork: "go 1.27.5\nuse ./state\nreplace github.com/x/y => ../y\n",
 			want:   map[string]bool{"state": true},
 		},
 		{
 			name:   "no use directives at all",
-			gowork: "go 1.27.4\n",
+			gowork: "go 1.27.5\n",
 			want:   map[string]bool{},
 		},
 	}

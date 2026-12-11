@@ -1,5 +1,5 @@
 module github.com/stablekernel/crucible/magefiles
 
-go 1.27.4
+go 1.27.5
 
 require github.com/magefile/mage v1.17.2

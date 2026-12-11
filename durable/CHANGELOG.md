@@ -203,7 +203,7 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   refusal, so `Recover` still fails on one whose parent Fire was refused, and an output
   recorded with a delivery's last Fire still replays into that transition. Only steps
   this version records get the fixes below.
-- Requires Go 1.27.4.
+- Requires Go 1.27.5.
 - **`Start` fails on a context refusal.** If a context's ending (ctx's, or one
   middleware derived from it) refuses a parent Fire an initial actor drove, such as a
   failed spawn's onError, `Start` returns an error wrapping the context's error and no

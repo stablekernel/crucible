@@ -1,6 +1,6 @@
 module github.com/stablekernel/crucible/sink/otel
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/stablekernel/crucible/sink v0.0.0
