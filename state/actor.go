@@ -3,6 +3,7 @@ package state
 import (
 	"context"
 	"encoding/json"
+	"errors"
 )
 
 // This file defines the actor-model contract: the declarative shape an actor
@@ -375,6 +376,8 @@ type actorAdapter[S comparable, E comparable, C any] struct {
 	// rather than silently swallowing it. It is read once via FireErr and cleared
 	// at the start of each DeliverFire.
 	fireErr error
+	// handled is the event the most recent DeliverFire handled (see HandledEvent).
+	handled any
 }
 
 // NewActor adapts a Cast child *Instance into an ActorInstance an ActorSystem can
@@ -423,16 +426,24 @@ func isActorEffect(eff Effect) bool {
 // DeliverFire fires one event through the wrapped child instance. An event that is
 // not the child's event type is ignored (a no-op), mirroring the kernel's
 // effect-type guards; one decoded from its JSON envelope counts as that type (see
-// envelopeEvent). It buffers the child's SpawnActor / StopActor effects for
+// envelopeEvent), but is still ignored, rather than failing the child, when the
+// child has no transition for it, since it may be a plain value sent in process that
+// was never the child's event. It buffers the child's SpawnActor / StopActor effects for
 // ChildEffects and reports whether the child reached its final state plus its
 // output.
 func (a *actorAdapter[S, E, C]) DeliverFire(ctx context.Context, event any) (bool, any) {
 	a.fireErr = nil
+	a.handled = event
+	_, typed := event.(E)
 	ev, ok := envelopeEvent[E](event)
 	if !ok {
 		return a.inst.InFinal(), a.outputIfDone()
 	}
+	a.handled = ev
 	res := a.inst.Fire(ctx, ev)
+	if !typed && errors.Is(res.Err, ErrNoTransition) {
+		return a.inst.InFinal(), a.outputIfDone()
+	}
 	a.fireErr = res.Err
 	for _, eff := range res.Effects {
 		if isActorEffect(eff) {
@@ -450,6 +461,12 @@ func (a *actorAdapter[S, E, C]) DeliverFire(ctx context.Context, event any) (boo
 // failure that routes onError or escalates, rather than swallowing it. It is not
 // part of the public ActorInstance contract.
 func (a *actorAdapter[S, E, C]) FireErr() error { return a.fireErr }
+
+// HandledEvent returns the event the most recent DeliverFire handled, as the child's
+// event type when it decoded into one. The ActorSystem reads it (via the optional
+// eventHandler interface) so a ForwardEvent forwards what the child handled, not the
+// decoded envelope value. It is not part of the public ActorInstance contract.
+func (a *actorAdapter[S, E, C]) HandledEvent() any { return a.handled }
 
 // InFinal reports whether the wrapped child instance's active configuration is
 // final. The ActorSystem reads it (via the optional finalActor interface) to

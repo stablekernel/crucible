@@ -223,3 +223,73 @@ func TestEnvelopeEvents_AValueTheEventTypeCannotHoldIsStillSkipped(t *testing.T)
 		})
 	}
 }
+
+// recordingActor is a host-built actor that records the events it is delivered.
+type recordingActor struct{ got []any }
+
+func (a *recordingActor) DeliverFire(_ context.Context, event any) (bool, any) {
+	a.got = append(a.got, event)
+	return false, nil
+}
+func (a *recordingActor) ChildEffects() []state.Effect { return nil }
+func (a *recordingActor) Output() any                  { return nil }
+
+// TestForwardEvent_ForwardsADecodedEventAsTheChildsType proves a child that
+// forwards a decoded message forwards its own event type, as it did live.
+func TestForwardEvent_ForwardsADecodedEventAsTheChildsType(t *testing.T) {
+	ctx := context.Background()
+	relay := state.Forge[string, numEvent, *trec]("relay").
+		State("ready").
+		Initial("ready").
+		Transition("ready").On(nChildDone).GoTo("ready").ForwardTo("", state.WithSendToSystemID("peer")).
+		Quench()
+	peer := &recordingActor{}
+	sys := state.NewActorSystem(numParent().Cast(&trec{}, state.WithInitialState[string]("supervising"))).
+		Register("relay", func(map[string]any) (state.ActorInstance, error) {
+			return state.NewActor(relay.Cast(&trec{}, state.WithInitialState[string]("ready")), nil), nil
+		}).
+		Register("peer", func(map[string]any) (state.ActorInstance, error) { return peer, nil })
+	sys.Absorb(ctx, []state.Effect{
+		state.SpawnActor{ID: "peer", SystemID: "peer", Src: state.Ref{Name: "peer"}},
+		state.SpawnActor{ID: "relay", Src: state.Ref{Name: "relay"}},
+	})
+
+	sys.Absorb(ctx, roundTripAll(t, []state.Effect{state.SendTo{TargetID: "relay", Event: nChildDone}}))
+
+	if len(peer.got) != 1 || peer.got[0] != nChildDone {
+		t.Fatalf("peer received %#v, want [%#v]", peer.got, nChildDone)
+	}
+}
+
+// TestDeliver_APlainValueAChildHasNoTransitionForIsIgnored proves a plain string
+// that decodes into the child's event type doesn't fail a child with no transition
+// for it, while the child's own event type still does.
+func TestDeliver_APlainValueAChildHasNoTransitionForIsIgnored(t *testing.T) {
+	child := state.Forge[string, nameEvent, *trec]("namechild").
+		State("ready").
+		State("told").
+		Initial("ready").
+		Transition("ready").On("tell").GoTo("told").
+		Quench()
+	for _, tc := range []struct {
+		name  string
+		event any
+		want  int
+	}{
+		{"plain string", "refresh", 1},
+		{"the child's event type", nameEvent("refresh"), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			sys := state.NewActorSystem(numParent().Cast(&trec{}, state.WithInitialState[string]("supervising"))).
+				Register("child", func(map[string]any) (state.ActorInstance, error) {
+					return state.NewActor(child.Cast(&trec{}, state.WithInitialState[string]("ready")), nil), nil
+				})
+			sys.Absorb(ctx, []state.Effect{state.SpawnActor{ID: "c", Src: state.Ref{Name: "child"}}})
+			sys.DeliverByID(ctx, "c", tc.event)
+			if got := sys.Running(); got != tc.want {
+				t.Fatalf("running actors = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

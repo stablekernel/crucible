@@ -552,7 +552,7 @@ func (s *ActorSystem[S, E, C]) routeError(ctx context.Context, e SpawnActor, err
 // round trip as it did before it.
 //
 // The decode is strict. A value E can't hold, such as 1.5 for an int enum, is not
-// usable, and neither is a float64 beyond 2^53 in magnitude, which may already have
+// usable, and neither is a float64 of 2^53 or more in magnitude, which may already have
 // been rounded on decode and would route as a different event. A composite (a map
 // or slice) is never re-decoded: decoding ignores unknown keys and leaves missing
 // fields at zero, so it could route the zero event an unset outcome leaves, and a
@@ -588,9 +588,9 @@ func envelopeEvent[E comparable](v any) (E, bool) {
 	return ev, true
 }
 
-// maxExactFloatInt is 2^53, the largest magnitude below which a float64 holds
-// every integer exactly.
-const maxExactFloatInt = 1 << 53
+// maxExactFloatInt is 2^53-1, the largest integer magnitude a decoded float64 holds
+// unambiguously: 2^53+1 rounds to 2^53, so a float64 of 2^53 may stand for either.
+const maxExactFloatInt = 1<<53 - 1
 
 // stop removes the actor under id and recursively stops its children. Stopping an
 // unknown id is a no-op (auto-stop-on-exit safety).
@@ -728,6 +728,14 @@ type finalActor interface {
 	InFinal() bool
 }
 
+// eventHandler is the optional interface a backing ActorInstance implements to
+// report the event its most recent DeliverFire handled, which a ForwardEvent
+// forwards. The standard actorAdapter implements it; for a host's own ActorInstance
+// that doesn't, the delivered event is forwarded as is.
+type eventHandler interface {
+	HandledEvent() any
+}
+
 // Tick drains the mailbox of the actor under id, firing each queued event through
 // the actor in order. When the actor reaches its final state it is settled: the
 // parent's onDone event (carrying the child's output) is fired through the parent
@@ -809,7 +817,11 @@ func (s *ActorSystem[S, E, C]) Tick(ctx context.Context, id string) []FireResult
 		// Spawn/stop the actor's own children and route the messages it sent. The
 		// actor is the sender for any message it emits, and the event it is handling
 		// is what a ForwardEvent forwards verbatim.
-		s.absorbChildren(ctx, id, env.event, inst.ChildEffects())
+		handled := env.event
+		if h, ok := inst.(eventHandler); ok {
+			handled = h.HandledEvent()
+		}
+		s.absorbChildren(ctx, id, handled, inst.ChildEffects())
 		if done {
 			if res, ok := s.settleCompletion(ctx, id, ra, output, nil); ok || res.Err != nil {
 				out = append(out, res)
