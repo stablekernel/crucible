@@ -22,7 +22,7 @@ type reservoirConfig struct {
 	now      func() time.Time
 	meter    telemetry.Meter
 	logger   *slog.Logger
-	maxBuf   int // 0 = unbounded
+	maxBuf   int // 0 = the default cap; < 0 = unbounded
 }
 
 func defaultReservoirConfig() reservoirConfig {
@@ -81,10 +81,45 @@ func WithReservoirLogger(l *slog.Logger) ReservoirOption {
 	}
 }
 
+// Unbounded is the WithMaxBuffered value that lets a Reservoir buffer without limit.
+// An unbounded buffer never drops, so an outage of the wrapped outlet grows
+// memory until the process is killed; prefer a cap sized to the host.
+const Unbounded = -1
+
+// defaultBufferFactor and minDefaultBuffer set the default buffer cap of a
+// Reservoir that flushes by size: ten batches, and never fewer than
+// minDefaultBuffer payloads.
+const (
+	defaultBufferFactor = 10
+	minDefaultBuffer    = 1000
+)
+
 // WithMaxBuffered caps the number of payloads held between flushes. Payloads
-// arriving over the cap are dropped and counted on sink.dropped. The default (0)
-// is unbounded.
+// arriving over the cap are dropped and counted on sink.dropped, and the
+// Reservoir logger records a WARN when dropping starts and another when it
+// stops. With n == 0, the default, a Reservoir that flushes by size caps at
+// ten times the batch size and at least 1,000; one that flushes only on its
+// interval (batch size <= 0) is unbounded, because only its traffic rate
+// says how much arrives between ticks, so give it an explicit cap. Any n < 0,
+// such as Unbounded, removes the cap.
 func WithMaxBuffered(n int) ReservoirOption { return func(c *reservoirConfig) { c.maxBuf = n } }
+
+// bufferCap resolves the configured cap: a positive cap as given, and -1 (no
+// cap) for any negative value. For 0 it is the default: ten batches and at
+// least minDefaultBuffer when flushing by size, and no cap when flushing only
+// on the interval.
+func (c reservoirConfig) bufferCap() int {
+	switch {
+	case c.maxBuf > 0:
+		return c.maxBuf
+	case c.maxBuf < 0:
+		return Unbounded
+	case c.size <= 0:
+		return Unbounded
+	default:
+		return max(defaultBufferFactor*c.size, minDefaultBuffer)
+	}
+}
 
 // reservoir buffers payloads and releases them to inner in batches, by size or
 // on an interval. It is an Outlet, a Flusher, and a Shutdowner.
@@ -105,6 +140,12 @@ type reservoir struct {
 	buf    []any
 	closed bool // set by Shutdown; Sink passes through afterward
 
+	// dropping is set while payloads are being dropped at the cap, and
+	// burstDropped counts them, so a burst logs one WARN as it starts and one
+	// as it ends rather than one per payload.
+	dropping     bool
+	burstDropped int
+
 	cancel   context.CancelFunc // stops the loop: no new tick starts
 	loopDone chan struct{}      // closed when the loop has exited; closed at once without one
 	once     sync.Once          // guards stopping the loop in Shutdown
@@ -120,7 +161,9 @@ type reservoir struct {
 // reaching the batch size or on the interval tick. The returned Outlet is also a
 // Flusher and a Shutdowner; call Shutdown (or attach it to a Manifold) to stop
 // the background loop and drain. Defaults: size 100, interval 5s, now = time.Now,
-// meter = telemetry.NopMeter(), a discarding logger, unbounded buffer. When inner is a BatchOutlet,
+// meter = telemetry.NopMeter(), a discarding logger, and a buffer capped at ten
+// batches and at least 1,000 payloads, or unbounded when flushing only on the
+// interval (see WithMaxBuffered). When inner is a BatchOutlet,
 // flushes use SinkBatch; otherwise each buffered payload is sunk in turn.
 func Reservoir(inner Outlet, opts ...ReservoirOption) Outlet {
 	cfg := defaultReservoirConfig()
@@ -132,7 +175,7 @@ func Reservoir(inner Outlet, opts ...ReservoirOption) Outlet {
 		size:         cfg.size,
 		interval:     cfg.interval,
 		now:          cfg.now,
-		maxBuf:       cfg.maxBuf,
+		maxBuf:       cfg.bufferCap(),
 		logger:       cfg.logger,
 		batchSize:    cfg.meter.Histogram("sink.batch_size", telemetry.WithUnit("{record}")),
 		flushLatency: cfg.meter.Histogram("sink.flush_latency_ms", telemetry.WithUnit("ms")),
@@ -164,15 +207,28 @@ func (r *reservoir) Sink(ctx context.Context, payload any) error {
 		return err
 	}
 	if r.maxBuf > 0 && len(r.buf) >= r.maxBuf {
+		started := !r.dropping
+		r.dropping = true
+		r.burstDropped++
 		r.mu.Unlock()
 		r.dropped.Add(ctx, 1)
+		if started {
+			r.logger.WarnContext(ctx, "sink: reservoir buffer full, dropping payloads",
+				slog.Int("max_buffered", r.maxBuf))
+		}
 		return nil
 	}
+	ended, burst := r.dropping, r.burstDropped
+	r.dropping, r.burstDropped = false, 0
 	r.buf = append(r.buf, payload)
 	full := r.size > 0 && len(r.buf) >= r.size
 	batch := r.takeLocked(full)
 	r.mu.Unlock()
 
+	if ended {
+		r.logger.WarnContext(ctx, "sink: reservoir buffer has room again, stopped dropping",
+			slog.Int("dropped", burst))
+	}
 	if batch == nil {
 		return nil
 	}

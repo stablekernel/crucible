@@ -66,8 +66,10 @@ m.Attach(batched)
 
 On flush, if the wrapped outlet implements `BatchOutlet` the Reservoir calls
 `SinkBatch` once; otherwise it loops `Sink`. It records `sink.batch_size` and
-`sink.flush_latency_ms`, drops past an optional `WithMaxBuffered` cap (counted on
-`sink.dropped`), and reads its clock through `WithReservoirClock`, so tests
+`sink.flush_latency_ms`, drops past its buffer cap (counted on `sink.dropped`, with a WARN as dropping
+starts and stops) — by default ten batches and at least 1,000 payloads, or
+none for an interval-only Reservoir; set it with `WithMaxBuffered`, or
+`WithMaxBuffered(sink.Unbounded)` for none — and reads its clock through `WithReservoirClock`, so tests
 drive flushes deterministically with **no sleeps**. The returned value is itself
 an `Outlet` (and a `Flusher` and `Shutdowner`), so it composes anywhere an outlet
 goes.
