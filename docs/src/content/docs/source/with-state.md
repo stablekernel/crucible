@@ -44,8 +44,10 @@ flowchart LR
 
 It loads the instance through an injected `Store[K]` interface, so the bridge
 does **not** hard-depend on the `durable` runtime; durable can supply an adapter.
-Two modes: stateless (a user fire-func, no persistence) and durable (load and
-persist).
+Three modes: durable (`Drive`, load and persist), transactional (`DriveTx`, the
+durable path inside a
+[Kafka transaction](#exactly-once-consume-process-produce-kafka-eos)), and
+stateless (`DriveFunc`, a user fire-func, no persistence).
 
 ## Exactly-once into the machine
 

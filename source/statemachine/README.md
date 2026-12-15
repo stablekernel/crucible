@@ -52,7 +52,24 @@ The ack comes only after a successful durable `Store.Save`
 ## Modes
 
 - **Durable** — `Drive` loads and saves each instance through a `Store`,
-  persisting the transition before acking. The exactly-once path.
+  persisting the transition before acking. Exactly-once into the machine, with
+  at-least-once delivery of the emitted effects.
+- **Transactional** — `DriveTx` runs the durable path inside a
+  `source.Transactional` consume-process-produce transaction (Kafka EOS): the
+  records a transition emits, produced through a `TxSink`, and the consumed
+  offset commit as one atomic unit. It requires:
+  - A subscription that satisfies `source.Transactional`: Kafka built with
+    `kafka.WithTransactional`. Other backends don't have the capability; use
+    `Drive` there.
+  - Per-key concurrency 1, so one key's transactions do not interleave. Keep the
+    Hopper at `source.WithConcurrency(1)`, its default: a Kafka subscription
+    runs one transaction at a time across all keys.
+
+  `Store.Save` runs inside the transaction but is not undone if the broker aborts
+  it. The redelivered message is then skipped as already applied, and the aborted
+  records are not produced again (#305). The skip needs a non-empty event id, and
+  no other event applied for that key in between; otherwise the message fires
+  again.
 - **Stateless** — `DriveFunc` fires each message against a caller-supplied
   function with no persistence, for a transient or externally-owned machine.
 
