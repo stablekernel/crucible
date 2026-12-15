@@ -132,18 +132,19 @@ func NewServiceRunner[S comparable, E comparable, C any](inst *Instance[S, E, C]
 // a host wires Fire's output back into the runner; call it with the effects of
 // every Fire (and once with the instance's StartEffects for the initial state). A
 // StartService whose OnDone/OnError is not the instance's event type is ignored,
-// since the kernel cannot have produced it.
+// since the kernel cannot have produced it; one decoded from its JSON envelope
+// counts as that type (see envelopeEvent).
 func (r *ServiceRunner[S, E, C]) Absorb(ctx context.Context, effects []Effect) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, eff := range effects {
 		switch e := eff.(type) {
 		case StartService:
-			done, ok := e.OnDone.(E)
+			done, ok := envelopeEvent[E](e.OnDone)
 			if !ok {
 				continue
 			}
-			erev, ok := e.OnError.(E)
+			erev, ok := envelopeEvent[E](e.OnError)
 			if !ok {
 				continue
 			}
