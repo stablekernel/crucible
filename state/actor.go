@@ -422,12 +422,13 @@ func isActorEffect(eff Effect) bool {
 
 // DeliverFire fires one event through the wrapped child instance. An event that is
 // not the child's event type is ignored (a no-op), mirroring the kernel's
-// effect-type guards. It buffers the child's SpawnActor / StopActor effects for
+// effect-type guards; one decoded from its JSON envelope counts as that type (see
+// envelopeEvent). It buffers the child's SpawnActor / StopActor effects for
 // ChildEffects and reports whether the child reached its final state plus its
 // output.
 func (a *actorAdapter[S, E, C]) DeliverFire(ctx context.Context, event any) (bool, any) {
 	a.fireErr = nil
-	ev, ok := event.(E)
+	ev, ok := envelopeEvent[E](event)
 	if !ok {
 		return a.inst.InFinal(), a.outputIfDone()
 	}

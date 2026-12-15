@@ -66,7 +66,8 @@ func NewScheduler[S comparable, E comparable, C any](inst *Instance[S, E, C]) *S
 // the scheduler; call it with the effects of every Fire (including those the
 // Scheduler itself triggers — Fire-on-elapse re-enters Absorb automatically).
 // A ScheduleAfter whose Event is not the instance's event type is ignored, since
-// the kernel cannot have produced it.
+// the kernel cannot have produced it; one decoded from its JSON envelope counts as
+// that type (see envelopeEvent).
 func (s *Scheduler[S, E, C]) Absorb(ctx context.Context, effects []Effect) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -78,7 +79,7 @@ func (s *Scheduler[S, E, C]) absorbLocked(effects []Effect) {
 	for _, eff := range effects {
 		switch e := eff.(type) {
 		case ScheduleAfter:
-			ev, ok := e.Event.(E)
+			ev, ok := envelopeEvent[E](e.Event)
 			if !ok {
 				continue
 			}

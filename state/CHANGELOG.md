@@ -198,6 +198,14 @@ counts as an additive (minor) versus breaking (major) change. Use the
   outcome is a plain string, number or bool that decodes into the event type (for
   example `WithSpawnOnError("childErr")` on a named-string parent) now routes it
   rather than escalating. (#281)
+- **The same holds for a decoded service, timer or actor message.** After a JSON round
+  trip of its envelope, a `StartService`, `ScheduleAfter`, `SendTo` or `SendParent`
+  carrying an int-enum or named-string event was skipped with no error: the service
+  never settled, the timer never fired, and the message was never delivered. The
+  `ServiceRunner`, `Scheduler` and `ActorSystem` now decode the event by the rules
+  above. As there, a live effect whose event is a plain string, number or bool that
+  decodes into the receiving machine's event type now counts as one too, such as a
+  string-event parent's `SendTo` to a child on a named-string type. (#300)
 - **`AbsorbRespawn` quiets only the actors it spawns.** Its quiet was one flag for the
   whole system, so a message another goroutine's delivery sent the parent while it ran
   was dropped. The quiet now rides the call chain that spawns each actor, and ends when
