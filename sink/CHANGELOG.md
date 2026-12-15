@@ -10,13 +10,14 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
 ### Changed
 
 - Requires Go 1.27.5.
-- A `Reservoir` that flushes by size buffers at most ten batches, and at least
-  1,000 payloads, by default, where it was unbounded. Payloads over the cap are
-  dropped and counted on `sink.dropped`, and the Reservoir logger records a
-  WARN when dropping starts and another when it stops, so an outage of the
-  wrapped outlet no longer grows memory without limit. A Reservoir that
-  flushes only on its interval stays unbounded by default; give it a cap with
-  `WithMaxBuffered`. `WithMaxBuffered(sink.Unbounded)` removes any cap.
+- A `Reservoir` with size-triggered flushing off (`WithBatchSize(0)`) buffers at
+  most 10,000 payloads by default, where it was unbounded. Payloads over the cap
+  are dropped and counted on `sink.dropped`, and the Reservoir logger records a
+  WARN when dropping starts and another when it stops. At the default 5s interval
+  that is 2,000 payloads a second, so set the cap with `WithMaxBuffered` above
+  your peak rate times the interval, or remove it with `WithMaxBuffered(sink.Unbounded)`. A
+  Reservoir that flushes by size is unchanged: it never holds a full batch, and
+  a batch whose flush fails is lost and counted on `sink.flush_failed`.
 
 ### Added
 

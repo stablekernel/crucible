@@ -82,42 +82,39 @@ func WithReservoirLogger(l *slog.Logger) ReservoirOption {
 }
 
 // Unbounded is the WithMaxBuffered value that lets a Reservoir buffer without limit.
-// An unbounded buffer never drops, so an outage of the wrapped outlet grows
-// memory until the process is killed; prefer a cap sized to the host.
+// One that flushes only on its interval then grows with its traffic between
+// flushes; prefer a cap sized to the host.
 const Unbounded = -1
 
-// defaultBufferFactor and minDefaultBuffer set the default buffer cap of a
-// Reservoir that flushes by size: ten batches, and never fewer than
-// minDefaultBuffer payloads.
-const (
-	defaultBufferFactor = 10
-	minDefaultBuffer    = 1000
-)
+// defaultMaxBuffered is the default buffer cap of a Reservoir that doesn't flush by
+// size.
+const defaultMaxBuffered = 10_000
 
 // WithMaxBuffered caps the number of payloads held between flushes. Payloads
 // arriving over the cap are dropped and counted on sink.dropped, and the
 // Reservoir logger records a WARN when dropping starts and another when it
-// stops. With n == 0, the default, a Reservoir that flushes by size caps at
-// ten times the batch size and at least 1,000; one that flushes only on its
-// interval (batch size <= 0) is unbounded, because only its traffic rate
-// says how much arrives between ticks, so give it an explicit cap. Any n < 0,
-// such as Unbounded, removes the cap.
+// stops. With n == 0, the default, a Reservoir that doesn't flush by size (batch
+// size <= 0) caps at 10,000. One that flushes by size needs no default cap: every
+// flush empties the buffer, even one that fails, so it never holds a full batch.
+// Any n < 0, such as Unbounded, removes the cap.
+//
+// Size the cap above the peak rate times the interval: at the default 5s interval,
+// 10,000 is reached at 2,000 payloads a second, even with a healthy outlet. Sink
+// returns nil for a dropped payload and the default meter and logger discard, so
+// wire WithReservoirMeter or WithReservoirLogger to see drops.
 func WithMaxBuffered(n int) ReservoirOption { return func(c *reservoirConfig) { c.maxBuf = n } }
 
-// bufferCap resolves the configured cap: a positive cap as given, and -1 (no
-// cap) for any negative value. For 0 it is the default: ten batches and at
-// least minDefaultBuffer when flushing by size, and no cap when flushing only
-// on the interval.
+// bufferCap resolves the configured cap: a positive cap as given, and Unbounded for
+// any negative value. For 0 it is defaultMaxBuffered without size-triggered
+// flushing, and Unbounded with it, where the batch size already bounds the buffer.
 func (c reservoirConfig) bufferCap() int {
 	switch {
 	case c.maxBuf > 0:
 		return c.maxBuf
-	case c.maxBuf < 0:
-		return Unbounded
-	case c.size <= 0:
+	case c.maxBuf < 0 || c.size > 0:
 		return Unbounded
 	default:
-		return max(defaultBufferFactor*c.size, minDefaultBuffer)
+		return defaultMaxBuffered
 	}
 }
 
@@ -161,10 +158,11 @@ type reservoir struct {
 // reaching the batch size or on the interval tick. The returned Outlet is also a
 // Flusher and a Shutdowner; call Shutdown (or attach it to a Manifold) to stop
 // the background loop and drain. Defaults: size 100, interval 5s, now = time.Now,
-// meter = telemetry.NopMeter(), a discarding logger, and a buffer capped at ten
-// batches and at least 1,000 payloads, or unbounded when flushing only on the
-// interval (see WithMaxBuffered). When inner is a BatchOutlet,
-// flushes use SinkBatch; otherwise each buffered payload is sunk in turn.
+// meter = telemetry.NopMeter(), a discarding logger, and, with size-triggered
+// flushing off, a buffer capped at 10,000 payloads (see WithMaxBuffered). A batch
+// whose flush fails is not buffered again: its records are lost and counted on
+// sink.flush_failed. When inner is a BatchOutlet, flushes use SinkBatch; otherwise
+// each buffered payload is sunk in turn.
 func Reservoir(inner Outlet, opts ...ReservoirOption) Outlet {
 	cfg := defaultReservoirConfig()
 	for _, o := range opts {
