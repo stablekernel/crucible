@@ -38,6 +38,9 @@ and this module adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.
   `sink.failed`, `sink.skipped`, `sink.dropped` counters plus the
   `sink.batch_size` and `sink.flush_latency_ms` histograms.
 - `sinktest.OutletConformance` harness for validating any `Outlet`.
+- Benchmarks for `Manifold.Sink` with 1, 4 and 8 outlets, with and without a slow
+  one, and for a `Reservoir` at 1,000 and 10,000 emits per second, reporting p50
+  and p99 emit latency. The README records a baseline.
 
 ### Fixed
 
